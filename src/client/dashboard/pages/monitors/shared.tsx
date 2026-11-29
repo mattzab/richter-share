@@ -66,10 +66,4 @@ export function HeartbeatBar({ checks, count = 30, className }: { checks: CheckP
 	);
 }
 
-export function uptimeColor(v: number | null | undefined): string {
-	if (v == null) return "text-muted-foreground";
-	if (v >= 99.9) return "text-emerald-600 dark:text-emerald-400";
-	if (v >= 99) return "text-lime-600 dark:text-lime-400";
-	if (v >= 95) return "text-amber-600 dark:text-amber-400";
-	return "text-red-600 dark:text-red-400";
-}
+export { uptimeColor } from "@/lib/status";

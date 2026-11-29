@@ -1,12 +1,17 @@
+import { buildTotal } from "../shared/total";
 import type { DayBar, HttpConfig, Maintenance, PublicItem, PublicPage, StatusPageGroup } from "../shared/types";
 import { parseJson } from "./db";
 import type { Env } from "./env";
 import { toAnnouncement, toPage, type PageRow, type SystemRow } from "./mappers";
-import { utcDay, type MonitorRow } from "./monitors/engine";
+import { dayKey, lastDays } from "./monitors/days";
+import { uptimeWindows } from "./monitors/uptime";
+import type { MonitorRow } from "./monitors/engine";
 import { LAT_SLOT_MS } from "./monitors/history";
 
 /** Built inside the Hub Durable Object from its live state; D1 only supplies pages, systems, incidents and announcements. */
 export interface PageSource {
+	/** Timezone the day bars are counted in (Settings → Timezone); UTC when absent. */
+	timezone?: string;
 	monitors(ids: string[]): MonitorRow[];
 	daily(ids: string[], fromDay: string, now: number): { monitor_id: string; day: string; up: number; down: number; degraded: number; maint: number }[];
 	latency(ids: string[], since: number): Map<string, { ts: number; ms: number }[]>;
@@ -44,10 +49,6 @@ export async function pageFor(env: Env, host: string, slug?: string): Promise<Pa
 	return db.prepare("SELECT * FROM status_pages WHERE published = 1 ORDER BY is_default DESC, created_at LIMIT 1").first<PageRow>();
 }
 
-function lastDays(n: number, now = Date.now()): string[] {
-	return Array.from({ length: n }, (_, i) => utcDay(now - (n - 1 - i) * 86_400_000));
-}
-
 export async function buildPublicPage(env: Env, row: PageRow, src: PageSource): Promise<PublicPage> {
 	const db = env.DB;
 	const page = toPage(env, row);
@@ -64,7 +65,8 @@ export async function buildPublicPage(env: Env, row: PageRow, src: PageSource): 
 	const monitorIds = layout.flatMap((g) => g.items.filter((i) => i.kind === "monitor").map((i) => i.id));
 	const systemIds = layout.flatMap((g) => g.items.filter((i) => i.kind === "system").map((i) => i.id));
 	const now = Date.now();
-	const days = lastDays(90, now);
+	const tz = src.timezone ?? "UTC";
+	const days = lastDays(90, now, tz);
 	const ph = (n: number) => Array(n).fill("?").join(",") || "''";
 
 	const monitors = src.monitors(monitorIds);
@@ -91,6 +93,13 @@ export async function buildPublicPage(env: Env, row: PageRow, src: PageSource): 
 	// Systems: per-day connected vs down minutes (maintenance excluded, as for monitors). Opt-in per page.
 	const cpu = showSystemCpu && systemIds.length && src.cpu ? src.cpu(systemIds, bucketStart, now) : null;
 	const sysDaily = showSystemUptime && systemIds.length ? src.systemDaily(systemIds, days[0], now) : [];
+	// 24h/7d/30d figures from already-loaded daily rows (no extra reads). Always included for visible items;
+	// the show_uptime_stats page flag only controls the public click-to-reveal UI.
+	const showStats = !!(row as PageRow & { show_uptime_stats?: number }).show_uptime_stats;
+	const statsOf = (rows: { day: string; up: number; down: number; degraded?: number }[]) => {
+		const w = uptimeWindows(rows, now, tz);
+		return { uptime_24h: w.h24, uptime_7d: w.d7, uptime_30d: w.d30 };
+	};
 	const sysBarsFor = (id: string): { bars: DayBar[]; uptime: number | null } => {
 		let down = 0;
 		let total = 0;
@@ -114,13 +123,15 @@ export async function buildPublicPage(env: Env, row: PageRow, src: PageSource): 
 			const n = d ? d.up + d.degraded + d.down : 0;
 			down += dayDown;
 			total += n;
-			const inc = incidents.filter((i) => i.monitor_id === id && utcDay(i.started_at) === day).length;
+			const inc = incidents.filter((i) => i.monitor_id === id && dayKey(i.started_at, tz) === day).length;
 			// Computed from the down share so an all-up day is exactly 100 despite fractional tail minutes.
 			return { day, uptime: n ? 100 - (100 * dayDown) / n : null, incidents: inc };
 		});
 		return { bars, uptime: total ? 100 - (100 * down) / total : null };
 	};
 
+	// Full 90-day bars per item for the optional Total row (kept even when the page hides bars).
+	const fullBars = new Map<string, DayBar[]>();
 	const groups = layout.map((g) => ({
 		name: g.name,
 		items: g.items
@@ -129,6 +140,8 @@ export async function buildPublicPage(env: Env, row: PageRow, src: PageSource): 
 					const m = monitors.find((x) => x.id === ref.id);
 					if (!m) return null;
 					const { bars, uptime } = barsFor(m.id);
+					fullBars.set(`monitor:${m.id}`, bars);
+					const monStats = statsOf(daily.filter((x) => x.monitor_id === m.id));
 					const rawUrl = m.type === "http" ? parseJson<HttpConfig>(m.config, { url: "" }).url : null;
 					// "Link to site" off: no link, and the address is scrubbed from the whole page below.
 					if (ref.link === false) noteHidden(m.id, rawUrl);
@@ -141,6 +154,7 @@ export async function buildPublicPage(env: Env, row: PageRow, src: PageSource): 
 						url: url ? url.split("?")[0] : null,
 						type: m.type,
 						uptime_90d: uptime,
+						...monStats,
 						bars: page.show_uptime_bars ? bars : [],
 						latency: page.show_latency ? (latency.get(m.id) ?? []) : undefined,
 						tags: page.show_tags ? parseJson(m.tags, []) : undefined,
@@ -150,6 +164,8 @@ export async function buildPublicPage(env: Env, row: PageRow, src: PageSource): 
 				if (!s) return null;
 				// Systems: status, and if enabled daily up/down uptime and a 24 h CPU % sparkline. No other metrics are public.
 				const up = showSystemUptime ? sysBarsFor(s.id) : null;
+				if (up) fullBars.set(`system:${s.id}`, up.bars);
+				const sysStats = statsOf(showSystemUptime ? sysDaily.filter((x) => x.system_id === s.id) : []);
 				const c = cpu?.get(s.id);
 				const status = pageSystemStatus(s.status, src.systemDownSince ? src.systemDownSince(s.id, now) : 0, pageGraceMs((s as { down_after?: number }).down_after), now);
 				return {
@@ -160,6 +176,7 @@ export async function buildPublicPage(env: Env, row: PageRow, src: PageSource): 
 					url: null,
 					type: "system",
 					uptime_90d: up ? up.uptime : null,
+					...sysStats,
 					bars: up && page.show_uptime_bars ? up.bars : [],
 					cpu: c ? c.series : undefined,
 					cpu_now: c ? (status === "up" ? c.now : null) : undefined,
@@ -170,6 +187,10 @@ export async function buildPublicPage(env: Env, row: PageRow, src: PageSource): 
 	}));
 
 	const all = groups.flatMap((g) => g.items);
+	// Default OFF (later migration). Built only from what this page already loaded: no extra reads.
+	const showTotal = !!(row as PageRow & { show_total?: number }).show_total;
+	const total = showTotal ? buildTotal(all, fullBars, days) : undefined;
+	if (total && !page.show_uptime_bars) total.bars = [];
 	const down = all.filter((i) => i.status === "down").length;
 	const overall: PublicPage["overall"] =
 		all.length && down / all.length > 0.5
@@ -207,9 +228,12 @@ export async function buildPublicPage(env: Env, row: PageRow, src: PageSource): 
 			custom_css: page.custom_css,
 			// Default ON (later migration); a row from before the column existed counts as on.
 			show_mobile_sparklines: ((row as PageRow & { show_mobile_sparklines?: number }).show_mobile_sparklines ?? 1) !== 0,
+			show_total: showTotal,
+			show_uptime_stats: showStats,
 		},
 		overall,
 		groups,
+		...(total ? { total } : {}),
 		announcements: anns.results.map(toAnnouncement).map(({ id, title, body, severity, created_at, ends_at }) => ({ id, title, body, severity, created_at, ends_at })),
 		maintenances: relevant
 			.filter((m) => m.active || (m.next_start ?? 0) - now < 14 * 86_400_000)

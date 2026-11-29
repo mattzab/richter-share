@@ -1,5 +1,6 @@
 import { parseJson } from "./db";
 import type { Env } from "./env";
+import { pushToDevices } from "./webpush";
 
 export interface NotifyMessage {
 	title: string; // short, e.g. "🔴 API is DOWN"
@@ -38,11 +39,17 @@ async function ensureOk(res: Response): Promise<void> {
 	}
 }
 
-export async function sendToChannel(type: string, cfg: Record<string, string>, m: NotifyMessage): Promise<void> {
+/** `env` and `path` (the dashboard page the alert is about) are used by the built-in "richter" push channel. */
+export async function sendToChannel(type: string, cfg: Record<string, string>, m: NotifyMessage, ctx?: { env: Env; path?: string }): Promise<void> {
 	const json = (url: string, body: unknown, headers: Record<string, string> = {}) =>
 		fetch(url, { method: "POST", headers: { "content-type": "application/json", ...headers }, body: JSON.stringify(body) });
 
 	switch (type) {
+		case "richter": {
+			if (!ctx) throw new Error("richter channel needs the Worker env");
+			await pushToDevices(ctx.env, { title: m.title, body: m.body, status: m.status, url: `https://${ctx.env.DASHBOARD_HOST}${ctx.path ?? "/"}` });
+			return;
+		}
 		case "discord":
 			return ensureOk(
 				await json(cfg.webhook_url, {
@@ -86,6 +93,7 @@ export async function sendToChannel(type: string, cfg: Record<string, string>, m
 					title: m.title,
 					message: m.body,
 					url: m.url || undefined,
+					device: cfg.device?.trim() || undefined,
 					priority: m.status === "down" ? 1 : 0,
 				}),
 			);
@@ -136,10 +144,11 @@ export async function notify(env: Env, target: { monitorId?: string; systemId?: 
 			)
 				.bind(target.systemId)
 				.all<ChannelRow>();
+	const path = target.monitorId ? `/monitors/${target.monitorId}` : target.systemId ? `/systems/${target.systemId}` : "/";
 	const results = await Promise.all(
 		rows.results.map(async (ch) => {
 			try {
-				await sendToChannel(ch.type, parseJson(ch.config, {}), m);
+				await sendToChannel(ch.type, parseJson(ch.config, {}), m, { env, path });
 				return { ch, error: null };
 			} catch (e) {
 				const error = (e as Error).message || String(e);

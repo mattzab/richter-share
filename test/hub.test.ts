@@ -264,6 +264,44 @@ describe("Hub", () => {
 		expect(dos.stats.puts - p).toBeLessThanOrEqual(8);
 	});
 
+	it("counts days in the configured timezone and rolls at local midnight", async () => {
+		const S = () => (hubObj as unknown as { S: { day: string; tz?: string } }).S;
+		const daily = () => d1.sql.prepare("SELECT day, up, down FROM monitor_daily WHERE monitor_id = 'hb' ORDER BY day").all() as { day: string; up: number; down: number }[];
+		await minute(2, true);
+		expect(S().day).toBe("2026-10-30");
+		expect(S().tz ?? "UTC").toBe("UTC");
+		// Switching the zone flushes today's counters under the old key and re-seeds for the local day.
+		d1.sql.prepare("INSERT OR REPLACE INTO settings(key, value) VALUES ('timezone', 'America/Boise')").run();
+		await hubObj.reload();
+		expect(S().tz).toBe("America/Boise");
+		expect(S().day).toBe("2026-10-30"); // 4 AM MDT
+		const ping = async (t: number) => {
+			vi.setSystemTime(t);
+			expect((await hubObj.ping("tok", "ok", true, null, null)).status).toBe(200);
+			await hubObj.tick(t);
+		};
+		// UTC midnight is 6 PM MDT: still the same local day, nothing rolls over.
+		await ping(Date.UTC(2026, 9, 31, 0, 30));
+		expect(S().day).toBe("2026-10-30");
+		expect(daily().map((r) => r.day)).toEqual(["2026-10-30"]);
+		// Local midnight (06:00Z): a new day and a fresh bar.
+		await ping(Date.UTC(2026, 9, 31, 5, 59));
+		await ping(Date.UTC(2026, 9, 31, 6, 0, 30));
+		expect(S().day).toBe("2026-10-31");
+		// The finished local day is written in full; the new one is only written on the next hour roll.
+		const done = daily();
+		expect(done.map((r) => r.day)).toEqual(["2026-10-30"]);
+		expect(done[0].down).toBe(0);
+		d1.sql
+			.prepare(`INSERT INTO status_pages(id, slug, title, layout, is_default, created_at) VALUES ('p', 'main', 'Status', ?, 1, ?)`)
+			.run(JSON.stringify([{ name: "Jobs", items: [{ kind: "monitor", id: "hb" }] }]), T0);
+		const page = JSON.parse((await hubObj.publicPage("status.test", "main"))!);
+		const bars = page.groups[0].items[0].bars as { day: string; uptime: number | null }[];
+		expect(bars.at(-1)!.day).toBe("2026-10-31");
+		expect(bars.at(-2)!.day).toBe("2026-10-30");
+		expect(bars.at(-2)!.uptime).toBe(100);
+	});
+
 	it("adds 90-day system uptime bars to the public page only when the page opts in", async () => {
 		const yday = new Date(T0 - 86_400_000).toISOString().slice(0, 10);
 		d1.sql.prepare("INSERT INTO systems(id, name, token, status, created_at) VALUES ('sys', 'Server', 'stok', 'up', ?)").run(T0 - 5 * 86_400_000);
@@ -373,6 +411,64 @@ describe("Hub", () => {
 		d1.sql.prepare("UPDATE status_pages SET show_mobile_sparklines = 0").run();
 		vi.advanceTimersByTime(61_000);
 		expect(await flag()).toBe(false);
+	});
+
+	it("adds a Total row (show_total, default off) combining every item on the page", async () => {
+		const yday = new Date(T0 - 86_400_000).toISOString().slice(0, 10);
+		d1.sql.prepare("INSERT INTO systems(id, name, token, status, created_at) VALUES ('sys', 'Server', 'stok', 'up', ?)").run(T0 - 5 * 86_400_000);
+		d1.sql.prepare("INSERT INTO system_daily(system_id, day, up, down, maint, outages) VALUES ('sys', ?, 1380, 60, 0, 1)").run(yday);
+		d1.sql
+			.prepare(`INSERT INTO status_pages(id, slug, title, layout, show_system_uptime, is_default, created_at) VALUES ('p', 'main', 'Status', ?, 1, 1, ?)`)
+			.run(JSON.stringify([{ name: "Infrastructure", items: [{ kind: "system", id: "sys" }] }]), T0);
+		await minute(3, true);
+		const get = async () => JSON.parse((await hubObj.publicPage("status.test", "main"))!);
+		const off = await get();
+		expect(off.page.show_total).toBe(false);
+		expect(off.total).toBeUndefined();
+		d1.sql.prepare("UPDATE status_pages SET show_total = 1").run();
+		vi.advanceTimersByTime(61_000);
+		const on = await get();
+		expect(on.page.show_total).toBe(true);
+		expect(on.total.name).toBe("Total");
+		expect(on.total.bars).toHaveLength(90);
+		expect(on.total.bars[88]).toMatchObject({ day: yday, incidents: 1, issues: ["Server"] });
+		expect(on.total.bars[88].worst).toBeCloseTo(100 - (100 * 60) / 1440, 5);
+		expect(on.total.incidents).toBe(1);
+		expect(on.total.uptime_90d).toBeCloseTo(on.groups[0].items[0].uptime_90d, 6);
+		expect(on.total.latency).toBeUndefined();
+		expect(on.total.url).toBeUndefined();
+		expect(on.groups[0].items).toHaveLength(1); // not added to the groups
+	});
+
+	it("always includes 24h/7d/30d/90d uptime on visible public items, from already-loaded daily rows", async () => {
+		const { periodUptime, uptime24h } = await import("../src/worker/monitors/uptime");
+		const today = "2026-10-30";
+		d1.sql
+			.prepare("INSERT INTO monitor_daily(monitor_id, day, up, down, degraded) VALUES ('hb', '2026-09-01', 0, 1440, 0), ('hb', '2026-10-10', 0, 1440, 0), ('hb', '2026-10-25', 720, 720, 0), ('hb', '2026-10-29', 1380, 60, 0)")
+			.run();
+		d1.sql
+			.prepare(`INSERT INTO status_pages(id, slug, title, layout, is_default, created_at) VALUES ('p', 'main', 'Status', ?, 1, ?)`)
+			.run(JSON.stringify([{ name: "Jobs", items: [{ kind: "monitor", id: "hb" }] }]), T0);
+		const get = async () => JSON.parse((await hubObj.publicPage("status.test", "main"))!);
+		const off = await get();
+		expect(off.page.show_uptime_stats).toBe(false); // UI toggle stays off by default
+		const item = off.groups[0].items[0];
+		const rows = [
+			{ monitor_id: "hb", day: "2026-09-01", up: 0, down: 1440, degraded: 0 },
+			{ monitor_id: "hb", day: "2026-10-10", up: 0, down: 1440, degraded: 0 },
+			{ monitor_id: "hb", day: "2026-10-25", up: 720, down: 720, degraded: 0 },
+			{ monitor_id: "hb", day: "2026-10-29", up: 1380, down: 60, degraded: 0 },
+		];
+		expect(item.uptime_24h).toBeCloseTo(uptime24h(rows, null, T0, "UTC").uptime!, 8);
+		expect(item.uptime_7d).toBeCloseTo(periodUptime(rows, 7, today)!, 8);
+		expect(item.uptime_30d).toBeCloseTo(periodUptime(rows, 30, today)!, 8);
+		expect(item.uptime_90d).toBeCloseTo(periodUptime(rows, 90, today)!, 8);
+		expect(off.groups[0].items).toHaveLength(1);
+		d1.sql.prepare("UPDATE status_pages SET show_uptime_stats = 1").run();
+		vi.advanceTimersByTime(61_000);
+		const on = await get();
+		expect(on.page.show_uptime_stats).toBe(true);
+		expect(on.groups[0].items[0].uptime_90d).toBeCloseTo(item.uptime_90d, 8);
 	});
 
 	describe("status pages: Consider down after (dashboard and alerts keep the real status)", () => {

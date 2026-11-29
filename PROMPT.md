@@ -297,7 +297,7 @@ Responds `200 {"ok":true}` or `404`. The UI shows copy-ready `curl`, cron, and s
 2. Budget subrequests. The Free plan allows 50 per invocation: reserve 5 for notifications and use at most 40 for checks. Run with concurrency 10. Leftover monitors wait for the next minute. Log what was skipped. Make the budget an env var (`SUBREQUEST_BUDGET`, default 40; Paid can raise it to 900).
 3. Spread load: when a monitor is created, set `next_check_at = now + hash(id) % interval_s`.
 4. After each check, apply `upside_down` (swap up/down; degraded stays degraded). Then apply retries: when `fail_streak < retries`, status stays the same, record it as a "pending retry" check, and set `next_check_at = now + retry_interval_s`. After that, transition the status.
-5. Write a `checks` row and upsert `monitor_daily` (UTC day).
+5. Write a `checks` row and upsert `monitor_daily` (day in Settings → Timezone, UTC when unset).
 6. Evaluate the passive types: heartbeat deadlines, system/container mirrors, groups.
 7. Maintenance: a monitor covered by an active window gets status `maintenance`, writes check status 3, opens no incident, and sends no alert. Uptime excludes maintenance time.
 8. Status transitions drive incidents and notifications (§7).
@@ -333,7 +333,7 @@ Each `notifications.type` has a config shape and a sender `send(channel, message
 | telegram | `{ bot_token, chat_id }` |
 | ntfy | `{ server="https://ntfy.sh", topic, token?, priority? }` |
 | gotify | `{ server, app_token, priority? }` |
-| pushover | `{ user_key, app_token }` |
+| pushover | `{ user_key, app_token, device? }` (blank/omitted `device` = all devices; comma-separated names are allowed) |
 | webhook | `{ url, method="POST", headers?, body_template? }`; the template supports `{{name}} {{status}} {{message}} {{url}} {{time}}`. Default body is the JSON event. |
 | email | `{ to }` via Cloudflare Email Service `send_email` binding (optional, behind a feature flag) |
 

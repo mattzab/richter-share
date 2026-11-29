@@ -79,6 +79,7 @@ interface FormState {
 	// heartbeat
 	period_s: number;
 	grace_s: number;
+	reset: "period" | "midnight";
 	// domain
 	domain: string;
 	warn_days: number;
@@ -119,6 +120,7 @@ const EMPTY: FormState = {
 	resolver: "https://cloudflare-dns.com/dns-query",
 	period_s: 86400,
 	grace_s: 3600,
+	reset: "period",
 	domain: "",
 	warn_days: 30,
 	system_id: "",
@@ -163,6 +165,7 @@ function fromMonitor(m: Monitor): FormState {
 		resolver: s("resolver", EMPTY.resolver),
 		period_s: Number(c.period_s ?? EMPTY.period_s),
 		grace_s: Number(c.grace_s ?? EMPTY.grace_s),
+		reset: c.reset === "midnight" ? "midnight" : "period",
 		domain: s("domain"),
 		warn_days: Number(c.warn_days ?? 30),
 		system_id: s("system_id"),
@@ -196,9 +199,11 @@ function validate(f: FormState): Errors {
 			if (!f.dns_name.trim()) e.dns_name = "Required";
 			break;
 		case "heartbeat":
-			if (!Number.isInteger(f.period_s) || f.period_s <= 0) e.period_s = "Enter a positive whole number";
-			else if (f.period_s < 60) e.period_s = "At least 60 seconds";
-			if (!Number.isInteger(f.grace_s) || f.grace_s < 0) e.grace_s = "Enter a whole number (0 for none)";
+			if (!(f.upside_down && f.reset === "midnight")) {
+				if (!Number.isInteger(f.period_s) || f.period_s <= 0) e.period_s = "Enter a positive whole number";
+				else if (f.period_s < 60) e.period_s = "At least 60 seconds";
+				if (!Number.isInteger(f.grace_s) || f.grace_s < 0) e.grace_s = "Enter a whole number (0 for none)";
+			}
 			break;
 		case "domain":
 			if (!/^[a-z0-9.-]+\.[a-z]{2,}$/i.test(f.domain.trim())) e.domain = "Enter a registrable domain, e.g. example.com";
@@ -245,7 +250,7 @@ function toInput(f: FormState): MonitorInput {
 			config = { name: f.dns_name.trim(), record_type: f.record_type, resolver: f.resolver.trim() || undefined, ...(f.expected.trim() ? { expected: splitList(f.expected) } : {}) };
 			break;
 		case "heartbeat":
-			config = { period_s: f.period_s, grace_s: f.grace_s };
+			config = { period_s: f.period_s, grace_s: f.grace_s, ...(f.upside_down ? { reset: f.reset } : {}) };
 			break;
 		case "domain":
 			config = { domain: f.domain.trim().toLowerCase(), warn_days: f.warn_days };
@@ -368,7 +373,8 @@ export function MonitorForm({ id }: { id?: string }) {
 
 	const num = (k: keyof FormState) => (e: React.ChangeEvent<HTMLInputElement>) => set(k, Number(e.target.value) as never);
 	const txt = (k: keyof FormState) => (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>) => set(k, e.target.value as never);
-	const passive = form.type === "heartbeat" || form.type === "system" || form.type === "container" || form.type === "group";
+	const scheduled = form.type !== "heartbeat" && form.type !== "system" && form.type !== "container" && form.type !== "group";
+	const showUpsideDown = form.type !== "system" && form.type !== "container" && form.type !== "group";
 
 	return (
 		<form onSubmit={submit} className="mx-auto max-w-3xl">
@@ -487,12 +493,47 @@ export function MonitorForm({ id }: { id?: string }) {
 
 					{form.type === "heartbeat" && (
 						<div className="grid gap-4 sm:grid-cols-2">
-							<Field label="Expected every" error={errors.period_s}>
-								<DurationInput aria-label="Expected every" value={form.period_s} onChange={(v) => set("period_s", v)} />
-							</Field>
-							<Field label="Grace period" error={errors.grace_s} hint="Extra time before the monitor goes down">
-								<DurationInput aria-label="Grace period" value={form.grace_s} onChange={(v) => set("grace_s", v)} />
-							</Field>
+							<div className="sm:col-span-2">
+								<SwitchRow
+									label="Upside-down mode"
+									description="A ping marks the monitor down; silence means it is up."
+									checked={form.upside_down}
+									onCheckedChange={(v) => {
+										setForm((f) => f && { ...f, upside_down: v, reset: v ? "midnight" : f.reset });
+										setErrors((e) => ({ ...e, upside_down: undefined }));
+									}}
+								/>
+							</div>
+							{form.upside_down && (
+								<fieldset className="sm:col-span-2 grid gap-2">
+									<legend className="text-sm font-medium">Reset</legend>
+									<p className="text-xs text-muted-foreground">Midnight is the calendar midnight in the timezone under Settings, not 24 hours after the ping.</p>
+									<label className={cn("flex cursor-pointer items-start gap-3 rounded-lg border p-3", form.reset === "midnight" ? "border-primary bg-primary/10 ring-1 ring-primary/40" : "hover:border-primary/40")}>
+										<input type="radio" name="heartbeat-reset" className="mt-1" checked={form.reset === "midnight"} onChange={() => set("reset", "midnight")} />
+										<span>
+											<span className="block text-sm font-medium">Stay down until midnight</span>
+											<span className="text-xs text-muted-foreground">The monitor stays down until the next calendar midnight, then returns to up if there is no new ping.</span>
+										</span>
+									</label>
+									<label className={cn("flex cursor-pointer items-start gap-3 rounded-lg border p-3", form.reset === "period" ? "border-primary bg-primary/10 ring-1 ring-primary/40" : "hover:border-primary/40")}>
+										<input type="radio" name="heartbeat-reset" className="mt-1" checked={form.reset === "period"} onChange={() => set("reset", "period")} />
+										<span>
+											<span className="block text-sm font-medium">Stay down for the expected interval</span>
+											<span className="text-xs text-muted-foreground">Uses the expected interval and grace period below, the same way a normal heartbeat stays up.</span>
+										</span>
+									</label>
+								</fieldset>
+							)}
+							{!(form.upside_down && form.reset === "midnight") && (
+								<>
+									<Field label="Expected every" error={errors.period_s}>
+										<DurationInput aria-label="Expected every" value={form.period_s} onChange={(v) => set("period_s", v)} />
+									</Field>
+									<Field label="Grace period" error={errors.grace_s} hint="Extra time before the monitor goes down">
+										<DurationInput aria-label="Grace period" value={form.grace_s} onChange={(v) => set("grace_s", v)} />
+									</Field>
+								</>
+							)}
 							<p className="text-xs text-muted-foreground sm:col-span-2">The ping URL and copy-ready curl, cron and systemd examples appear on the monitor page after saving.</p>
 						</div>
 					)}
@@ -576,7 +617,7 @@ export function MonitorForm({ id }: { id?: string }) {
 				{form.type !== "group" && (
 					<Section title="Advanced" description="Interval, retries, timeouts, degraded threshold, upside-down mode and reminders">
 						<div className="grid gap-4 sm:grid-cols-2">
-							{!passive && (
+							{scheduled && (
 								<>
 									<Field label="Check interval" error={errors.interval_s}>
 										<DurationInput aria-label="Check interval" value={form.interval_s} onChange={(v) => set("interval_s", v)} />
@@ -589,12 +630,12 @@ export function MonitorForm({ id }: { id?: string }) {
 							<Field label="Retries" hint="Failed checks before the monitor is marked down">
 								<Input type="number" min={0} max={10} value={form.retries} onChange={num("retries")} />
 							</Field>
-							{!passive && (
+							{scheduled && (
 								<Field label="Retry interval" error={errors.retry_interval_s}>
 									<DurationInput aria-label="Retry interval" value={form.retry_interval_s} onChange={(v) => set("retry_interval_s", v)} />
 								</Field>
 							)}
-							{!passive && (
+							{scheduled && (
 								<Field label="Degraded above (ms)" hint="Slower responses are shown as degraded (no alert)">
 									<Input type="number" min={0} value={form.max_latency_ms} onChange={txt("max_latency_ms")} placeholder="Off" />
 								</Field>
@@ -602,7 +643,7 @@ export function MonitorForm({ id }: { id?: string }) {
 							<Field label="Resend notification every N failed checks" hint="0 = notify once">
 								<Input type="number" min={0} value={form.resend_every} onChange={num("resend_every")} />
 							</Field>
-							{!passive && (
+							{showUpsideDown && form.type !== "heartbeat" && (
 								<div className="sm:col-span-2">
 									<SwitchRow
 										label="Upside-down mode"

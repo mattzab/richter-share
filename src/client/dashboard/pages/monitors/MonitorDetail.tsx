@@ -4,6 +4,7 @@ import { useMemo, useState } from "react";
 import { Link, useLocation } from "wouter";
 import { admin } from "@/api";
 import { ChartCard, TimeChart } from "@/components/charts";
+import { UptimeStatCard } from "@/components/uptime-stats";
 import { Badge, StatusBadge, TagChip } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
@@ -187,10 +188,12 @@ export function MonitorDetail({ id }: { id: string }) {
 				<>
 					<div className="mb-4 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-7">
 						{cards.map(([label, value, cls]) => (
-							<Card key={label} className="p-3">
-								<p className="text-xs text-muted-foreground">{label}</p>
-								<div className={cn("mt-1 text-lg font-semibold tabular-nums", cls)}>{uptime.loading && !uptime.data && label !== "Current latency" ? <Skeleton className="h-6 w-16" /> : value}</div>
-							</Card>
+							<UptimeStatCard
+								key={label}
+								label={label}
+								className={cls}
+								value={uptime.loading && !uptime.data && label !== "Current latency" ? <Skeleton className="h-6 w-16" /> : value}
+							/>
 						))}
 					</div>
 

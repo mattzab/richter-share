@@ -1,6 +1,6 @@
 import { Hono } from "hono";
 import { z } from "zod";
-import type { AccessSettings, Me, Role, CheckPoint, Incident, MonitorListItem, NotificationLogEntry, Overview, PackageSnapshot, PackageUpdate, ServicesSnapshot, StatsRange, SystemAlert, SystemdService, UptimeSummary } from "../../shared/types";
+import type { AccessSettings, Me, PushDevice, Role, CheckPoint, Incident, MonitorListItem, NotificationLogEntry, Overview, PackageSnapshot, PackageUpdate, ServicesSnapshot, StatsRange, SystemAlert, SystemdService, UptimeSummary } from "../../shared/types";
 import { authenticate, type AccessIdentity } from "../access";
 import { getHubKey } from "../beszel/keys";
 import { EVENT_METRICS } from "../beszel/update-alerts";
@@ -10,11 +10,13 @@ import { installFor, toAnnouncement, toChannel, toMonitor, toPage, toSystem, typ
 import { liveSystems } from "../beszel/live";
 import { overlay, type HubView } from "../hub";
 import { hub, hubReload, hubView } from "../hub-client";
-import { runCheck, utcDay, type MonitorRow } from "../monitors/engine";
-import { uptime24h, type DailyCounts } from "../monitors/uptime";
+import { addDays, dayKey, zoneOrUtc } from "../monitors/days";
+import { runCheck, type MonitorRow } from "../monitors/engine";
+import { periodUptime, uptime24h, type DailyCounts } from "../monitors/uptime";
 import { toMaintenance, type MaintenanceRow } from "../monitors/maintenance";
 import { nextState } from "../monitors/state";
 import { logNotifications, sendToChannel, type NotifyMessage } from "../notify";
+import { deviceId, getVapidKeys, isAcceptableEndpoint, pushToDevices } from "../webpush";
 import { READ_BLOCKED_GET, READ_REDACTED_GET, redactForReadOnly } from "../redact";
 import { AccessApiError, accessConfigured, invalidateRoles, listUsers, managedPolicyEmails, normEmail, ownerEmail, roleOf, syncAccessPolicy } from "../users";
 
@@ -64,7 +66,7 @@ admin.use("*", async (c, next) => {
 	if (path.startsWith("/access")) return;
 	// Any successful change may touch monitors, maintenances or a public page: let the Hub re-read
 	// its config and drop its page snapshots. An import replaces monitors wholesale, so reseed.
-	if (c.req.method !== "GET" && c.res.status < 400 && !/\/monitors\/(test|[^/]+\/check-now)$/.test(c.req.path)) {
+	if (c.req.method !== "GET" && c.res.status < 400 && !/\/monitors\/(test|[^/]+\/check-now)$|\/push\//.test(c.req.path)) {
 		await hubReload(c.env, c.req.path.endsWith("/import") ? { reseed: true } : {});
 	}
 });
@@ -196,7 +198,13 @@ admin.get("/settings", async (c) => c.json(await settingsOf(c.env)));
 admin.put("/settings", async (c) => {
 	const body = z.object({ site_title: z.string().min(1).max(80).optional(), timezone: z.string().max(64).optional() }).parse(await c.req.json());
 	if (body.site_title) await setSetting(c.env.DB, "site_title", body.site_title);
-	if (body.timezone) await setSetting(c.env.DB, "timezone", body.timezone);
+	if (body.timezone) {
+		if (zoneOrUtc(body.timezone) !== body.timezone) throw new HttpError(400, "Unknown timezone", "timezone");
+		const before = await getSetting(c.env.DB, "timezone");
+		await setSetting(c.env.DB, "timezone", body.timezone);
+		// Day bars and daily uptime switch to the new zone's midnight right away.
+		if (before !== body.timezone) await hubReload(c.env);
+	}
 	return c.json(await settingsOf(c.env));
 });
 
@@ -465,6 +473,8 @@ function validateConfig(type: string, cfg: Record<string, unknown>): Record<stri
 		case "heartbeat":
 			cfg.period_s = Number(cfg.period_s ?? 3600);
 			cfg.grace_s = Number(cfg.grace_s ?? 300);
+			if (cfg.reset === "period") delete cfg.reset;
+			else if (cfg.reset != null && cfg.reset !== "midnight") throw new HttpError(400, 'config.reset must be "period" or "midnight"', "config.reset");
 			break;
 		case "domain":
 			req("domain");
@@ -508,14 +518,15 @@ admin.get("/monitors", async (c) => {
 		hubView(c.env),
 	]);
 	const now = view?.now ?? Date.now();
-	const today = utcDay(now);
-	const yday = utcDay(now - 86_400_000);
+	const tz = view?.timezone ?? zoneOrUtc(await getSetting(db, "timezone"));
+	const today = dayKey(now, tz);
+	const yday = addDays(today, -1);
 	// Live state, last 30 checks and today's/yesterday's counts all come from the Hub: no history reads.
 	const list: MonitorListItem[] = rows.results.map((r) => {
 		const daily = [...asDaily(r.id, today, view?.today[r.id]), ...asDaily(r.id, yday, view?.yesterday[r.id])];
 		return {
 			...toMonitor(c.env, overlay(r, view?.live[r.id]), links.results.filter((l) => l.monitor_id === r.id).map((l) => l.notification_id)),
-			uptime_24h: uptime24h(daily, null, now).uptime,
+			uptime_24h: uptime24h(daily, null, now, tz).uptime,
 			recent: (view?.recent[r.id] ?? []).map(({ ts, status, latency_ms, message }) => ({ ts, status, latency_ms, message })),
 		};
 	});
@@ -573,7 +584,7 @@ admin.post("/monitors/test", async (c) => {
 	const body = monitorSchema.parse(await c.req.json());
 	const cfg = validateConfig(body.type, body.config ?? {});
 	const now = Date.now();
-	const raw = await runCheck(c.env, { id: "test", type: body.type, config: JSON.stringify(cfg), timeout_ms: body.timeout_ms ?? 10000, last_ping_at: null, run_started_at: null, created_at: now }, now);
+	const raw = await runCheck(c.env, { id: "test", type: body.type, config: JSON.stringify(cfg), timeout_ms: body.timeout_ms ?? 10000, last_ping_at: null, run_started_at: null, created_at: now }, now, { timezone: (await getSetting(c.env.DB, "timezone")) ?? "UTC" });
 	if (!raw) return c.json({ ok: true, status: "pending", latency_ms: null, message: body.type === "group" ? "Groups take the worst status of their members" : "Waiting for data" });
 	const s = nextState({ prev: "pending", fail_streak: 0, down_checks: 0, retries: 0, upside_down: !!body.upside_down, max_latency_ms: body.max_latency_ms ?? null, resend_every: 0 }, raw, false);
 	return c.json({ ok: s.status !== "down", status: s.status, latency_ms: raw.latency_ms, message: s.message });
@@ -603,7 +614,7 @@ admin.patch("/monitors/:id", async (c) => {
 	}
 	const reset: Record<string, unknown> = {};
 	if (body.type && body.type !== row.type) reset.status = "pending";
-	if (body.interval_s || body.config) {
+	if (body.interval_s || body.config || body.upside_down !== undefined || body.retries !== undefined) {
 		set("next_check_at", Date.now());
 		reset.next_check_at = Date.now();
 	}
@@ -660,7 +671,7 @@ admin.post("/monitors/:id/:action{pause|resume|clone|check-now}", async (c) => {
 		default: {
 			const st = await hub(c.env).monitorState(id).catch(() => null);
 			const live = overlay(row, st?.live ?? undefined);
-			const raw = await runCheck(c.env, live);
+			const raw = await runCheck(c.env, live, Date.now(), { timezone: (await getSetting(c.env.DB, "timezone")) ?? "UTC" });
 			if (!raw) return c.json({ ok: true, status: live.status, latency_ms: null, message: "Nothing to check yet" });
 			const s = nextState({ prev: "pending", fail_streak: 0, down_checks: 0, retries: 0, upside_down: !!row.upside_down, max_latency_ms: row.max_latency_ms, resend_every: 0 }, raw, false);
 			return c.json({ ok: s.status !== "down", status: s.status, latency_ms: raw.latency_ms, message: s.message });
@@ -682,25 +693,17 @@ admin.get("/monitors/:id/uptime", async (c) => {
 	const [view, hist] = await Promise.all([
 		hubView(c.env),
 		db.prepare("SELECT day, up, down, degraded, latency_sum, latency_n FROM monitor_daily WHERE monitor_id = ? AND day > ?")
-			.bind(id, utcDay(Date.now() - 365 * 86_400_000))
+			.bind(id, addDays(dayKey(Date.now()), -366))
 			.all<Omit<DailyCounts, "monitor_id">>(),
 	]);
 	const now = view?.now ?? Date.now();
-	const today = utcDay(now);
+	const tz = view?.timezone ?? zoneOrUtc(await getSetting(db, "timezone"));
+	const today = dayKey(now, tz);
 	// Today's row is whatever the Hub has (D1 lags up to an hour); earlier days from one D1 query.
 	const rowsAll: DailyCounts[] = hist.results.filter((r) => !view || r.day !== today).map((r) => ({ ...r, monitor_id: id }));
 	if (view) rowsAll.push(...asDaily(id, today, view.today[id]));
-	const h24 = uptime24h(rowsAll.filter((r) => r.day >= utcDay(now - 86_400_000)), null, now);
-	const days = (n: number) => {
-		const from = utcDay(now - n * 86_400_000);
-		let up = 0;
-		let down = 0;
-		for (const r of rowsAll) if (r.day > from) {
-			up += r.up + r.degraded;
-			down += r.down;
-		}
-		return up + down ? (100 * up) / (up + down) : null;
-	};
+	const h24 = uptime24h(rowsAll.filter((r) => r.day >= addDays(today, -1)), null, now, tz);
+	const days = (n: number) => periodUptime(rowsAll, n, today);
 	const live = overlay(row, view?.live[id]);
 	const out: UptimeSummary = {
 		h24: h24.uptime,
@@ -734,7 +737,7 @@ admin.get("/incidents", async (c) => {
 
 const channelSchema = z.object({
 	name: z.string().min(1).max(80),
-	type: z.enum(["discord", "slack", "telegram", "ntfy", "gotify", "pushover", "webhook"]),
+	type: z.enum(["richter", "discord", "slack", "telegram", "ntfy", "gotify", "pushover", "webhook"]),
 	config: z.record(z.string(), z.string()),
 	enabled: bool.optional(),
 	apply_default: bool.optional(),
@@ -792,12 +795,50 @@ admin.post("/notifications/:id/test", async (c) => {
 	};
 	let error: string | null = null;
 	try {
-		await sendToChannel(ch.type, ch.config, m);
+		await sendToChannel(ch.type, ch.config, m, { env: c.env });
 	} catch (e) {
 		error = (e as Error).message || String(e);
 	}
 	await logNotifications(c.env, { kind: "test", id: null }, m, [{ ch, error }]);
 	return c.json(error ? { ok: false, error } : { ok: true });
+});
+
+// Built-in "richter" channel: Web Push devices. The VAPID key pair is this deployment's own
+// (generated on first use); only the public half is ever returned.
+
+const pushDevices = async (env: Env): Promise<PushDevice[]> =>
+	(await env.DB.prepare("SELECT id, label, created_by, created_at FROM push_subscriptions ORDER BY created_at").all<PushDevice>()).results;
+
+admin.get("/push", async (c) => c.json({ public_key: (await getVapidKeys(c.env.DB)).publicKey, devices: await pushDevices(c.env) }));
+admin.post("/push/devices", async (c) => {
+	const b = z
+		.object({
+			endpoint: z.string().max(1024),
+			keys: z.object({ p256dh: z.string().min(80).max(100), auth: z.string().min(16).max(32) }),
+			label: z.string().max(80).optional(),
+		})
+		.parse(await c.req.json());
+	if (!isAcceptableEndpoint(b.endpoint)) throw new HttpError(400, "Not a push service endpoint", "endpoint");
+	const id = await deviceId(b.endpoint);
+	await c.env.DB.prepare(
+		`INSERT INTO push_subscriptions(id, endpoint, p256dh, auth, label, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)
+		 ON CONFLICT(endpoint) DO UPDATE SET p256dh = excluded.p256dh, auth = excluded.auth, label = excluded.label`,
+	)
+		.bind(id, b.endpoint, b.keys.p256dh, b.keys.auth, b.label?.trim() || "Browser", c.get("identity").email, Date.now())
+		.run();
+	return c.json({ id, devices: await pushDevices(c.env) }, 201);
+});
+admin.delete("/push/devices/:id", async (c) => {
+	await c.env.DB.prepare("DELETE FROM push_subscriptions WHERE id = ?").bind(c.req.param("id")).run();
+	return c.json({ devices: await pushDevices(c.env) });
+});
+admin.post("/push/test", async (c) => {
+	try {
+		const r = await pushToDevices(c.env, { title: "🔔 Richter test notification", body: "Notifications from Richter are working.", status: "info", url: `https://${c.env.DASHBOARD_HOST}/notifications` });
+		return c.json({ ok: true, ...r, devices: await pushDevices(c.env) });
+	} catch (e) {
+		return c.json({ ok: false, error: (e as Error).message, devices: await pushDevices(c.env) });
+	}
 });
 
 /** Notification log, newest first: `?before=<id>` pages back, `limit` up to 200 (default 50). */
@@ -834,18 +875,22 @@ const pageSchema = z.object({
 	show_system_uptime: bool.optional(),
 	show_system_cpu: bool.optional(),
 	show_mobile_sparklines: bool.optional(),
+	show_total: bool.optional(),
+	show_uptime_stats: bool.optional(),
 	published: bool.optional(),
 	is_default: bool.optional(),
 	accent_color: z.string().max(20).nullable().optional(),
 	custom_css: z.string().max(20000).nullable().optional(),
 });
-/** status_pages.show_system_uptime / show_system_cpu / show_mobile_sparklines (later migrations) are read here rather than in mappers.toPage. */
-type PageRowX = PageRow & { show_system_uptime?: number; show_system_cpu?: number; show_mobile_sparklines?: number };
+/** status_pages.show_system_uptime / show_system_cpu / show_mobile_sparklines / show_total / show_uptime_stats (later migrations) are read here rather than in mappers.toPage. */
+type PageRowX = PageRow & { show_system_uptime?: number; show_system_cpu?: number; show_mobile_sparklines?: number; show_total?: number; show_uptime_stats?: number };
 const pageOut = (env: Env, r: PageRow) => ({
 	...toPage(env, r),
 	show_system_uptime: !!(r as PageRowX).show_system_uptime,
 	show_system_cpu: ((r as PageRowX).show_system_cpu ?? 1) !== 0,
 	show_mobile_sparklines: ((r as PageRowX).show_mobile_sparklines ?? 1) !== 0,
+	show_total: !!(r as PageRowX).show_total,
+	show_uptime_stats: !!(r as PageRowX).show_uptime_stats,
 });
 const getPage = (env: Env, id: string) => env.DB.prepare("SELECT * FROM status_pages WHERE id = ?").bind(id).first<PageRow>();
 
@@ -860,10 +905,10 @@ async function writePage(env: Env, id: string, b: z.infer<typeof pageSchema>, cu
 	if (b.is_default) await env.DB.prepare("UPDATE status_pages SET is_default = 0 WHERE id != ?").bind(id).run();
 	await env.DB.prepare(
 		`INSERT INTO status_pages(id, slug, title, description, logo_url, custom_domain, footer_text, layout, show_uptime_bars, show_latency,
-		  show_tags, show_system_uptime, show_system_cpu, show_mobile_sparklines, published, is_default, accent_color, custom_css, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		  show_tags, show_system_uptime, show_system_cpu, show_mobile_sparklines, show_total, show_uptime_stats, published, is_default, accent_color, custom_css, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(id) DO UPDATE SET slug = excluded.slug, title = excluded.title, description = excluded.description, logo_url = excluded.logo_url,
 		  custom_domain = excluded.custom_domain, footer_text = excluded.footer_text, layout = excluded.layout, show_uptime_bars = excluded.show_uptime_bars,
-		  show_latency = excluded.show_latency, show_tags = excluded.show_tags, show_system_uptime = excluded.show_system_uptime, show_system_cpu = excluded.show_system_cpu, show_mobile_sparklines = excluded.show_mobile_sparklines, published = excluded.published, is_default = excluded.is_default,
+		  show_latency = excluded.show_latency, show_tags = excluded.show_tags, show_system_uptime = excluded.show_system_uptime, show_system_cpu = excluded.show_system_cpu, show_mobile_sparklines = excluded.show_mobile_sparklines, show_total = excluded.show_total, show_uptime_stats = excluded.show_uptime_stats, published = excluded.published, is_default = excluded.is_default,
 		  accent_color = excluded.accent_color, custom_css = excluded.custom_css`,
 	)
 		.bind(
@@ -881,6 +926,8 @@ async function writePage(env: Env, id: string, b: z.infer<typeof pageSchema>, cu
 			b.show_system_uptime !== undefined ? b.show_system_uptime : ((cur as PageRowX | null)?.show_system_uptime ?? 0),
 			b.show_system_cpu !== undefined ? b.show_system_cpu : ((cur as PageRowX | null)?.show_system_cpu ?? 1),
 			b.show_mobile_sparklines !== undefined ? b.show_mobile_sparklines : ((cur as PageRowX | null)?.show_mobile_sparklines ?? 1),
+			b.show_total !== undefined ? b.show_total : ((cur as PageRowX | null)?.show_total ?? 0),
+			b.show_uptime_stats !== undefined ? b.show_uptime_stats : ((cur as PageRowX | null)?.show_uptime_stats ?? 0),
 			v("published", b.published) ?? 1,
 			v("is_default", b.is_default) ?? 0,
 			v("accent_color", b.accent_color),

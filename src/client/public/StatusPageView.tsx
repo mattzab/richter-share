@@ -1,8 +1,9 @@
-import type { DayBar, PublicItem, PublicPage } from "@shared/types";
-import { AlertTriangle, CheckCircle2, ExternalLink, Info, LogIn, Moon, Rss, Sun, Wrench, XCircle } from "lucide-react";
+import type { DayBar, PublicItem, PublicPage, PublicTotal, TotalDayBar } from "@shared/types";
+import { AlertTriangle, CheckCircle2, ChevronDown, ExternalLink, Info, LogIn, Moon, Rss, Sun, Wrench, XCircle } from "lucide-react";
 import { useRef, useState } from "react";
 import { ApiError } from "@/api";
 import { Sparkline } from "@/components/sparkline";
+import { ITEM_UPTIME_STATS, UptimeStatCards } from "@/components/uptime-stats";
 import { Logo } from "@/components/logo";
 import { Skeleton } from "@/components/ui/skeleton";
 import { formatDateTime, formatDayKey, formatDurationMs, formatMs, formatUptime, timeAgo } from "@/lib/format";
@@ -146,6 +147,11 @@ export function StatusPageView({ path, slug, dashboardUrl }: { path: string; slu
 				)}
 
 				<div className="space-y-5">
+					{data.total && (
+						<section className="status-group status-total overflow-hidden rounded-xl border bg-card shadow-xs">
+							<TotalRow total={data.total} />
+						</section>
+					)}
 					{data.groups.map((g) => (
 						<section key={g.name} className="status-group overflow-hidden rounded-xl border bg-card shadow-xs">
 							<h2 className="border-b bg-muted/30 px-4 py-3 text-sm font-semibold sm:px-5">{g.name}</h2>
@@ -159,6 +165,7 @@ export function StatusPageView({ path, slug, dashboardUrl }: { path: string; slu
 										showTags={page.show_tags}
 										sparkCol={sparkCol}
 										mobileSpark={page.show_mobile_sparklines !== false}
+										showStats={!!page.show_uptime_stats}
 									/>
 								))}
 								{g.items.length === 0 && <p className="px-5 py-4 text-sm text-muted-foreground">Nothing here yet.</p>}
@@ -256,6 +263,7 @@ function ItemRow({
 	showTags,
 	sparkCol,
 	mobileSpark,
+	showStats,
 }: {
 	item: PublicItem;
 	showBars: boolean;
@@ -263,9 +271,13 @@ function ItemRow({
 	showTags: boolean;
 	sparkCol: boolean;
 	mobileSpark: boolean;
+	showStats: boolean;
 }) {
 	const pill = PILL[item.status] ?? PILL.pending;
 	const sp = spark(item, showLatency);
+	const [open, setOpen] = useState(false);
+	const panelId = `uptime-stats-${item.kind}-${item.id}`;
+	const nameCls = "break-words leading-snug [overflow-wrap:anywhere] sm:truncate sm:leading-normal font-medium";
 	return (
 		<div className="status-item px-4 py-3.5 sm:px-5">
 			{/* Long names wrap on phones (truncate on sm+); uptime and badge stay vertically centered beside them.
@@ -274,13 +286,35 @@ function ItemRow({
 			    (page setting show_mobile_sparklines) so names and bars keep the full width. */}
 			<div className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 sm:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] sm:gap-x-4">
 				<div className="flex min-w-0 items-center gap-2">
-					{item.url ? (
+					{showStats ? (
+						<button
+							type="button"
+							className="inline-flex min-w-0 items-center gap-1 rounded-sm text-left hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+							aria-expanded={open}
+							aria-controls={panelId}
+							onClick={() => setOpen((v) => !v)}
+						>
+							<span className={nameCls}>{item.name}</span>
+							<ChevronDown className={cn("size-3.5 shrink-0 text-muted-foreground transition-transform", open && "rotate-180")} />
+						</button>
+					) : item.url ? (
 						<a href={item.url} target="_blank" rel="noopener noreferrer" className="group inline-flex min-w-0 items-center gap-1 font-medium hover:text-primary">
-							<span className="break-words leading-snug [overflow-wrap:anywhere] sm:truncate sm:leading-normal">{item.name}</span>
+							<span className={nameCls}>{item.name}</span>
 							<ExternalLink className="size-3.5 shrink-0 opacity-0 transition-opacity group-hover:opacity-60" />
 						</a>
 					) : (
-						<span className="break-words leading-snug [overflow-wrap:anywhere] sm:truncate sm:leading-normal font-medium">{item.name}</span>
+						<span className={nameCls}>{item.name}</span>
+					)}
+					{showStats && item.url && (
+						<a
+							href={item.url}
+							target="_blank"
+							rel="noopener noreferrer"
+							className="inline-flex shrink-0 text-muted-foreground hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring rounded-sm"
+							aria-label={`Open ${item.name}`}
+						>
+							<ExternalLink className="size-3.5" />
+						</a>
 					)}
 					{showTags &&
 						item.tags?.map((t) => (
@@ -327,33 +361,65 @@ function ItemRow({
 					</span>
 				</div>
 			)}
+			{showStats && open && (
+				<UptimeStatCards
+					id={panelId}
+					className="mt-3"
+					stats={ITEM_UPTIME_STATS.map(({ label, key }) => ({ label, value: item[key] }))}
+				/>
+			)}
 			{showBars && item.bars.length > 0 && <UptimeBars bars={item.bars} />}
 		</div>
 	);
 }
 
-/** 90 daily bars (30 on phones) with a hover/tap tooltip. */
-function UptimeBars({ bars }: { bars: DayBar[] }) {
+const TOTAL_PILL: Record<PublicTotal["status"], AnyStatus> = { up: "up", degraded: "degraded", down: "down", maintenance: "maintenance" };
+
+/** The optional "Total" row: every item on the page combined. Name, 90-day uptime and status; bars only, no sparkline or link. */
+function TotalRow({ total }: { total: PublicTotal }) {
+	const pill = PILL[TOTAL_PILL[total.status]];
+	return (
+		<div className="status-item px-4 py-3.5 sm:px-5">
+			<div className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 sm:gap-x-4">
+				<span className="min-w-0 break-words font-semibold leading-snug [overflow-wrap:anywhere] sm:truncate sm:leading-normal">{total.name}</span>
+				<div className="flex items-center justify-end gap-3">
+					<span className="whitespace-nowrap text-sm tabular-nums text-muted-foreground sm:w-16 sm:text-right" title="Uptime, last 90 days (average of all items)">
+						{formatUptime(total.uptime_90d)}
+					</span>
+					<span className="flex shrink-0 justify-end sm:w-[6.5rem]">
+						<span className={cn("whitespace-nowrap rounded-full px-2.5 py-0.5 text-xs font-medium", pill.cls)}>{pill.label}</span>
+					</span>
+				</div>
+			</div>
+			{total.bars.length > 0 && <UptimeBars bars={total.bars} incidents={total.incidents} />}
+		</div>
+	);
+}
+
+/** 90 daily bars (same history on phones and desktop) with a hover/tap tooltip. Total-row bars are
+ *  colored by the day's worst item and list the items that had issues. */
+function UptimeBars({ bars, incidents }: { bars: (DayBar | TotalDayBar)[]; incidents?: number }) {
 	const [hover, setHover] = useState<{ i: number; x: number } | null>(null);
 	const ref = useRef<HTMLDivElement>(null);
 	const width = ref.current?.offsetWidth ?? 0;
 	const b = hover ? bars[hover.i] : null;
 	const show = (i: number, el: HTMLElement) => setHover({ i, x: el.offsetLeft + el.offsetWidth / 2 });
-	const mobileStart = Math.max(0, bars.length - 30);
+	const incidentCount = incidents ?? bars.reduce((n, d) => n + d.incidents, 0);
+	const color = (d: DayBar | TotalDayBar) => dayBarColor("worst" in d ? (d as TotalDayBar).worst : d.uptime);
+	const issues: string[] = b && "issues" in b ? (b as TotalDayBar).issues : [];
 
 	return (
 		<div className="mt-2.5">
 			<div ref={ref} className="relative" onPointerLeave={() => setHover(null)}>
-				<div className="flex h-8 items-stretch gap-[2px]">
+				<div className="flex h-8 items-stretch gap-px sm:gap-[2px]">
 					{bars.map((d, i) => (
 						<span
 							key={d.day}
 							onPointerEnter={(e) => show(i, e.currentTarget)}
 							onClick={(e) => show(i, e.currentTarget)}
 							className={cn(
-								"flex-1 rounded-[2px] transition-opacity hover:opacity-75",
-								dayBarColor(d.uptime),
-								i < mobileStart && "hidden sm:block",
+								"min-w-0 flex-1 rounded-[2px] transition-opacity hover:opacity-75",
+								color(d),
 								hover?.i === i && "opacity-75",
 							)}
 						/>
@@ -369,7 +435,7 @@ function UptimeBars({ bars }: { bars: DayBar[] }) {
 					>
 						<p className="font-medium">{formatDayKey(b.day)}</p>
 						<p className="mt-1 flex items-center gap-1.5">
-							<span className={cn("size-2 rounded-full", dayBarColor(b.uptime))} />
+							<span className={cn("size-2 rounded-full", color(b))} />
 							{b.uptime == null ? "No data" : `${formatUptime(b.uptime)} uptime`}
 						</p>
 						{b.incidents > 0 ? (
@@ -379,15 +445,21 @@ function UptimeBars({ bars }: { bars: DayBar[] }) {
 						) : b.uptime != null ? (
 							<p className="mt-0.5 text-muted-foreground">No incidents</p>
 						) : null}
+						{issues.length > 0 && (
+							<p className="mt-1 break-words text-muted-foreground">
+								<span className="font-medium text-foreground">Issues:</span> {issues.join(", ")}
+							</p>
+						)}
 					</div>
 				)}
 			</div>
-			<div className="mt-1.5 flex justify-between text-[11px] text-muted-foreground">
-				<span>
-					<span className="sm:hidden">30 days ago</span>
-					<span className="hidden sm:inline">{bars.length} days ago</span>
+			{/* Each incident is counted once, on the day it started, so the per-day counts sum to unique incidents. */}
+			<div className="mt-1.5 grid grid-cols-[1fr_auto_1fr] items-baseline gap-2 text-[11px] text-muted-foreground">
+				<span>{bars.length} days ago</span>
+				<span className="status-incident-count whitespace-nowrap text-center tabular-nums">
+					{incidentCount} incident{incidentCount === 1 ? "" : "s"}
 				</span>
-				<span>Today</span>
+				<span className="text-right">Today</span>
 			</div>
 		</div>
 	);

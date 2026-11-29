@@ -5,11 +5,27 @@
 A serverless uptime and infrastructure monitor for self-hosted gear that runs entirely on Cloudflare (Workers, Durable Objects, D1 and Cron). No server of its own to keep up.
 
 - **Server metrics, Beszel-compatible.** Richter is a drop-in hub for the stock [`henrygd/beszel-agent`](https://github.com/henrygd/beszel): CPU, memory, disk, network, temperatures, Docker containers, systemd services and (with an agent that reports them) pending package and security updates.
-- **Uptime checks.** HTTP(S) with keyword or JSON-path matching, TCP, DNS, domain expiry (RDAP), heartbeat/push monitors (cron jobs, backups), container monitors, and groups. Retries, upside-down mode, latency limits, tags, pause/clone.
-- **Public status pages.** As many as you like, each with its own slug or custom domain, groups, 90-day uptime bars, sparklines, incidents, maintenance windows and announcements, an Atom feed, badges, embeds and link previews. Per item you can hide the link to a site so its address never appears publicly.
-- **Alerts.** Discord, Slack, Telegram, ntfy, Gotify, Pushover and generic webhooks, with per-monitor routing, "still down" reminders and a send log.
+- **Uptime checks.** HTTP(S) with keyword or JSON-path matching, TCP, DNS, domain expiry (RDAP), heartbeat/push monitors (cron jobs, backups), container monitors, and groups. Retries, upside-down mode (heartbeats can stay down until local midnight), latency limits, tags, pause/clone.
+- **Public status pages.** As many as you like, each with its own slug or custom domain, groups, 90-day uptime bars with an incident count, an optional combined Total row, optional click-to-show 24h/7d/30d/90d uptime, sparklines (optionally on phones too), incidents, maintenance windows and announcements, an Atom feed, badges, embeds and link previews. Per item you can hide the link to a site so its address never appears publicly.
+- **Alerts.** Built-in browser/phone push (no third-party service or tokens), Discord, Slack, Telegram, ntfy, Gotify, Pushover (with optional device targeting) and generic webhooks, with per-monitor routing, "still down" reminders and a send log.
 - **Dashboard behind Cloudflare Access**, with optional extra users (Full or Read-only) managed from Settings.
 - **Prometheus `/metrics`** and an HTTP API ([`docs/API.md`](docs/API.md)).
+
+## Screenshots
+
+<p align="center">
+  <img src="docs/screenshots/status-page.webp" width="62%" alt="Public status page with a combined Total row, 90-day uptime bars, incident counts and 24h/7d/30d/90d uptime stats">
+  &nbsp;
+  <img src="docs/screenshots/status-page-mobile.webp" width="27%" alt="Public status page on a phone">
+</p>
+
+![Systems overview: CPU, memory, disk, network, temperatures, services and pending updates for each server](docs/screenshots/systems.webp)
+
+![System detail with CPU, memory and disk charts](docs/screenshots/system-detail.webp)
+
+![Monitors grouped into folders with recent checks, latency and uptime](docs/screenshots/monitors.webp)
+
+*Screenshots use the built-in demo data (`VITE_MOCK=1`, see [Develop](#develop)).*
 
 Design notes live in [`docs/DECISIONS.md`](docs/DECISIONS.md); the original build spec is [`PROMPT.md`](PROMPT.md).
 
@@ -67,6 +83,10 @@ Workers can't do ICMP ping, raw TLS-expiry checks or port 25; see `docs/DECISION
 
    Without it, only the policies you set up in Zero Trust decide who gets in.
 
+## Settings
+
+Under **Settings**, set the site title and the **Timezone**. Days start at local midnight in that timezone: the status page's daily bars, daily uptime, "Today", and the heartbeat midnight reset. It defaults to UTC.
+
 ## Add a server
 
 In the dashboard, open **Systems → Add system** and run the install command it shows (Linux, macOS/Homebrew, Windows, FreeBSD or Docker). The agent connects out to `wss://<publicHost>/api/beszel/agent-connect` with the `HUB_URL`, `TOKEN` and `KEY` it is given, so you don't need to open any ports. WebSocket mode only; Beszel's SSH mode isn't supported.
@@ -74,6 +94,25 @@ In the dashboard, open **Systems → Add system** and run the install command it
 ## Heartbeats
 
 Create a **Heartbeat** monitor and have your job call its ping URL, `https://<publicHost>/ping/<token>` (`/start`, `/fail` or `/<exit code>` suffixes work too, as does Uptime Kuma's `?status=up&msg=&ping=`). Treat the token like a password.
+
+With **Upside down** on (for example, a job that pings only when something goes wrong), a heartbeat can either recover after its period or **Stay down until midnight**: any ping keeps it down until the next calendar midnight in your Settings timezone.
+
+## Notifications
+
+Under **Notifications → Add channel**, pick a type. Most types post to an outside service (Discord, Slack, Telegram, ntfy, Gotify, Pushover, webhook); their tokens and URLs are entered in the dashboard and stored in D1. Pushover has an optional **Device** field (blank sends to all your devices; comma-separated device names are allowed).
+
+**Richter (browser push)** is built in and needs no tokens or setup: open the channel and tap **Enable notifications on this device** on each browser or phone that should get alerts. The deployment creates its own Web Push (VAPID) key pair on first use and keeps it in D1, so there is nothing to configure. On iPhone/iPad, first add the dashboard to the Home Screen from Safari (Share → Add to Home Screen) and enable notifications from that icon (iOS 16.4+). On Android, Chrome works in a tab, but installing it (⋮ → Install app / Add to Home screen) is more reliable.
+
+## Status pages
+
+Create pages under **Status pages**. A page can live at `https://<publicHost>/s/<slug>`, be the default page at `https://<publicHost>/`, or use its own custom domain. Each page has display toggles under **Status pages → (page) → Settings**:
+
+- uptime bars (90 days, with the incident count centered below each item), latency sparklines, tags, system uptime and CPU;
+- **Sparklines on mobile** (on by default);
+- **Show Total** (off by default): one row at the top that combines every item into a single set of 90-day bars. Each day is colored by that day's worst item, and hovering shows the average uptime and which items had issues;
+- **Show uptime stats** (off by default): clicking an item's name shows its 24h / 7d / 30d / 90d uptime.
+
+Per item, **Link to site** can be turned off so the site's address never appears on the public page, feed, badges or embeds.
 
 ## Configuration
 
@@ -97,6 +136,10 @@ Secrets (Worker secrets, never in the config):
 | `CF_ACCESS_API_TOKEN` | Optional. Access: Apps and Policies Edit, for managing dashboard users |
 
 Notification channel credentials (webhook URLs, bot tokens) are entered in the dashboard and stored in D1; Read-only users never see them.
+
+## Updating
+
+Pull the latest code and run `npx cf deploy` again. Schema changes are applied automatically on the first request after a deploy; no manual migrations are needed. If you're coming from the original Richter, see [UPGRADING.md](UPGRADING.md).
 
 ## Develop
 

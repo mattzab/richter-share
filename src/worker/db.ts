@@ -135,6 +135,26 @@ CREATE TABLE IF NOT EXISTS users (
 	`
 ALTER TABLE status_pages ADD COLUMN show_mobile_sparklines INTEGER NOT NULL DEFAULT 1
 `,
+	// Browsers/phones registered for the built-in "Richter" push channel (Web Push subscriptions).
+	`
+CREATE TABLE IF NOT EXISTS push_subscriptions (
+	id TEXT PRIMARY KEY,
+	endpoint TEXT UNIQUE NOT NULL,
+	p256dh TEXT NOT NULL,
+	auth TEXT NOT NULL,
+	label TEXT NOT NULL,
+	created_by TEXT,
+	created_at INTEGER NOT NULL
+)
+`,
+	// Status pages: optional "Total" row combining every displayed item (off by default).
+	`
+ALTER TABLE status_pages ADD COLUMN show_total INTEGER NOT NULL DEFAULT 0
+`,
+	// Status pages: click an item's name to show 24h / 7d / 30d / 90d uptime (off by default).
+	`
+ALTER TABLE status_pages ADD COLUMN show_uptime_stats INTEGER NOT NULL DEFAULT 0
+`,
 ];
 
 let migratedIsolate = false;

@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <!-- Richter app icon: the favicon's seismograph trace on a full-bleed violet tile.
+       Opaque, unrounded (iOS and Android apply their own mask); the trace sits inside the
+       central 80% safe zone so maskable crops never clip it. Rendered to public/icons by
+       scripts/icons.mjs. -->
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#8b5cf6"/>
+      <stop offset="1" stop-color="#6d28d9"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0.5" cy="0.42" r="0.6">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.16"/>
+      <stop offset="1" stop-color="#ffffff" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect width="1024" height="1024" fill="url(#bg)"/>
+  <rect width="1024" height="1024" fill="url(#glow)"/>
+  <!-- Faint recording-paper grid -->
+  <g stroke="#ffffff" stroke-opacity="0.10" stroke-width="6">
+    <path d="M0 352H1024M0 672H1024"/>
+  </g>
+  <path d="M0 512H1024" stroke="#ffffff" stroke-opacity="0.14" stroke-width="6"/>
+  <!-- Trace (same shape as favicon.svg), centered -->
+  <g transform="translate(512 512) scale(12.5) translate(-32 -30)">
+    <path d="M7 34h9l4-7 5 19 6.5-32 6 27 4-11 3.5 4H57" fill="none" stroke="#ffffff" stroke-width="4.2" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+</svg>

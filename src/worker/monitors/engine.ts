@@ -2,6 +2,7 @@ import type { ContainerMonitorConfig, DnsConfig, DomainConfig, HeartbeatConfig, 
 import { parseJson } from "../db";
 import type { Env } from "../env";
 import { checkDns, checkDomain, checkHttp, checkTcp, type CheckResult } from "./checks";
+import { dayKey } from "./days";
 
 export interface MonitorRow {
 	id: string;
@@ -41,10 +42,45 @@ export function utcDay(ts: number): string {
 	return new Date(ts).toISOString().slice(0, 10);
 }
 
+/** Calendar date (YYYY-MM-DD) in a named timezone. Invalid zones fall back to UTC. */
+export function localDay(ts: number, timeZone: string): string {
+	return dayKey(ts, timeZone);
+}
+
+/**
+ * Heartbeat raw outcome. Midnight mode is a calendar day in `timeZone`, not a rolling 24 h
+ * from the ping. `upside_down` only affects the never-pinged midnight case (skip the pending wait
+ * so nextState can flip immediately to UP).
+ */
+export function evaluateHeartbeat(
+	cfg: HeartbeatConfig,
+	m: { last_ping_at: number | null; created_at: number; upside_down?: number | boolean },
+	now: number,
+	timeZone = "UTC",
+): CheckResult | null {
+	if (cfg.reset === "midnight") {
+		if (!m.last_ping_at) return { ok: false, latency_ms: null, message: "No ping received" };
+		if (localDay(m.last_ping_at, timeZone) === localDay(now, timeZone)) return { ok: true, latency_ms: null, message: "Ping received today" };
+		return { ok: false, latency_ms: null, message: "No ping received today" };
+	}
+	const deadline = (cfg.period_s + cfg.grace_s) * 1000;
+	if (!m.last_ping_at) {
+		// Never pinged: pending until one full period + grace has passed since creation.
+		if (now - m.created_at < deadline) return null;
+		return { ok: false, latency_ms: null, message: "No ping received yet" };
+	}
+	const age = now - m.last_ping_at;
+	if (age > deadline) return { ok: false, latency_ms: null, message: `No ping for ${Math.round(age / 60000)} min` };
+	if (age > cfg.period_s * 1000) return { ok: true, degraded: true, latency_ms: null, message: "Late, within grace period" };
+	return { ok: true, latency_ms: null, message: "Last ping on time" };
+}
+
 /** Lookups the Hub passes in so a tick does not re-query D1 or the agent per monitor. */
 export interface CheckDeps {
 	system?: (id: string) => { status: string; name: string } | null | undefined;
 	containers?: (systemId: string) => Promise<{ created_at: number; stats: string } | null>;
+	/** Site timezone from Settings; used by midnight-reset heartbeats. Defaults to UTC. */
+	timezone?: string;
 }
 
 /** Latest 1m container snapshot, kept in the system's AgentConnection Durable Object. */
@@ -77,16 +113,7 @@ export async function runCheck(
 			return checkDomain(parseJson<DomainConfig>(m.config, { domain: "" }), timeout);
 		case "heartbeat": {
 			const cfg = parseJson<HeartbeatConfig>(m.config, { period_s: 3600, grace_s: 300 });
-			const deadline = (cfg.period_s + cfg.grace_s) * 1000;
-			if (!m.last_ping_at) {
-				// Never pinged: pending until one full period + grace has passed since creation.
-				if (now - m.created_at < deadline) return null;
-				return { ok: false, latency_ms: null, message: "No ping received yet" };
-			}
-			const age = now - m.last_ping_at;
-			if (age > deadline) return { ok: false, latency_ms: null, message: `No ping for ${Math.round(age / 60000)} min` };
-			if (age > cfg.period_s * 1000) return { ok: true, degraded: true, latency_ms: null, message: "Late, within grace period" };
-			return { ok: true, latency_ms: null, message: "Last ping on time" };
+			return evaluateHeartbeat(cfg, m, now, deps.timezone ?? "UTC");
 		}
 		case "system": {
 			const cfg = parseJson<SystemMonitorConfig>(m.config, { system_id: "" });

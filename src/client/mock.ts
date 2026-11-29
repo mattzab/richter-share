@@ -1,5 +1,6 @@
 // In-memory fake backend for UI development. Only loaded when VITE_MOCK=1.
 // Covers every endpoint in docs/API.md; mutations persist until reload.
+import { buildTotal } from "@shared/total";
 import type {
 	AccessSettings,
 	DashboardUser,
@@ -321,6 +322,8 @@ const pages: StatusPage[] = [
 		show_tags: false,
 		show_system_uptime: true,
 		show_system_cpu: true,
+		show_total: true,
+		show_uptime_stats: true,
 		published: true,
 		is_default: true,
 		accent_color: "#7c3aed",
@@ -415,6 +418,9 @@ function publicPage(p: StatusPage): PublicPage {
 						url: null,
 						type: "system",
 						uptime_90d: on ? 99.97 : null,
+						uptime_24h: on ? 99.99 : null,
+						uptime_7d: on ? 99.98 : null,
+						uptime_30d: on ? 99.97 : null,
 						bars: on && p.show_uptime_bars ? b : [],
 						cpu,
 						cpu_now: cpu ? cpu[cpu.length - 1].pct : undefined,
@@ -433,6 +439,9 @@ function publicPage(p: StatusPage): PublicPage {
 					url: m.type === "http" && ref.link !== false ? (m.config as { url: string }).url : null,
 					type: m.type,
 					uptime_90d: uptimeOf(c, 0),
+					uptime_24h: uptimeOf(c, now() - DAY),
+					uptime_7d: uptimeOf(c, now() - 7 * DAY),
+					uptime_30d: uptimeOf(c, now() - 30 * DAY),
 					bars: b,
 					latency: p.show_latency ? c.filter((x) => x.ts > now() - DAY && x.latency_ms != null).filter((_, i) => i % 15 === 0).map((x) => ({ ts: x.ts, ms: x.latency_ms! })) : undefined,
 					tags: m.tags,
@@ -452,10 +461,13 @@ function publicPage(p: StatusPage): PublicPage {
 					? "degraded"
 					: "operational";
 	const ids = new Set(items.map((i) => i.id));
+	const days = items.find((i) => i.bars.length)?.bars.map((b) => b.day) ?? [];
+	const total = p.show_total ? buildTotal(items, new Map(items.map((i) => [`${i.kind}:${i.id}`, i.bars])), days) : undefined;
 	return {
 		page: p,
 		overall,
 		groups,
+		...(total ? { total } : {}),
 		announcements: announcements.filter((a) => a.status_page_id == null || a.status_page_id === p.id),
 		maintenances: maintenances.filter((m) => m.monitor_ids.some((x) => ids.has(x)) || m.system_ids.some((x) => ids.has(x))),
 		incidents: incidents.filter((i) => ids.has(i.monitor_id) && i.started_at > now() - 14 * DAY).map((i) => ({ id: i.id, name: i.monitor_name ?? "", started_at: i.started_at, resolved_at: i.resolved_at, cause: i.cause })),
@@ -717,6 +729,11 @@ function notifLog(): NotificationLogEntry[] {
 	out.sort((a, b) => b.ts - a.ts).forEach((e, i) => (e.id = 1000 - i));
 	return (notifLogCache = out);
 }
+// Built-in Richter push channel (mock: devices only, no real push).
+const pushDevices = [{ id: "mockdevice1", label: "Safari on iPhone (Home Screen app)", created_by: "owner@example.com", created_at: T0 - 3 * DAY }];
+on("GET", `${A}/push`, () => ({ public_key: "BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4", devices: pushDevices }));
+on("DELETE", `${A}/push/devices/:id`, (m) => (remove(pushDevices, m[1]), { devices: pushDevices }));
+on("POST", `${A}/push/test`, () => ({ ok: true, sent: pushDevices.length, removed: 0, devices: pushDevices }));
 on("GET", `${A}/notification-log`, (_, __, q) => {
 	const before = Number(q.get("before")) || Infinity;
 	const limit = Number(q.get("limit")) || 50;
@@ -727,7 +744,7 @@ on("GET", `${A}/notification-log`, (_, __, q) => {
 on("GET", `${A}/status-pages`, () => pages.map((p) => ({ ...p, url: pageUrl(p) })));
 on("POST", `${A}/status-pages`, (_, b) => {
 	if (pages.some((p) => p.slug === b.slug)) throw new ApiError("slug already in use", 409, "slug");
-	const p: StatusPage = { id: id15(), description: null, logo_url: null, custom_domain: null, footer_text: null, layout: [], show_uptime_bars: true, show_latency: true, show_tags: false, show_system_uptime: false, show_system_cpu: true, show_mobile_sparklines: true, published: true, is_default: false, accent_color: null, custom_css: null, created_at: now(), url: "", ...b };
+	const p: StatusPage = { id: id15(), description: null, logo_url: null, custom_domain: null, footer_text: null, layout: [], show_uptime_bars: true, show_latency: true, show_tags: false, show_system_uptime: false, show_system_cpu: true, show_mobile_sparklines: true, show_total: false, show_uptime_stats: false, published: true, is_default: false, accent_color: null, custom_css: null, created_at: now(), url: "", ...b };
 	pages.push(p);
 	return { ...p, url: pageUrl(p) };
 });

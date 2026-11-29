@@ -4,7 +4,7 @@ import type { Env } from "../env";
 import { type NotifyMessage, notify } from "../notify";
 
 /**
- * Package update and systemd alerts, ported from the mattzab/beszel fork (SecurityUpdates, PackageUpdates)
+ * Package update and systemd alerts, ported from a Beszel fork (SecurityUpdates, PackageUpdates)
  * and henrygd/beszel (SystemdFailed). They notify on state changes only and write to D1 only
  * when an alert's state or last seen count changes.
  */

@@ -1,14 +1,15 @@
 import { Hono, type Context } from "hono";
 import type { PublicPage, StatusPageGroup } from "../../shared/types";
-import { parseJson } from "../db";
+import { getSetting, parseJson } from "../db";
 import type { Env } from "../env";
 import { overlay } from "../hub";
 import { hub } from "../hub-client";
-import { utcDay, type MonitorRow } from "../monitors/engine";
+import { addDays, dayKey, zoneOrUtc } from "../monitors/days";
+import type { MonitorRow } from "../monitors/engine";
 import { CARD_H, CARD_W, cardPng, OVERALL_TEXT } from "../og/card";
 
 /** Edge-cache generation for public JSON and OG images. */
-const CACHE_V = 2;
+const CACHE_V = 3;
 
 type Ctx = { Bindings: Env };
 export const pub = new Hono<Ctx>();
@@ -236,9 +237,10 @@ pub.get("/badge/:id/:file", async (c) => {
 		color = COLOR[message] ?? "#9ca3af";
 	} else if (kind === "uptime") {
 		const days = Math.min(Number(c.req.query("days") ?? 30), 365);
-		// Closed days from D1; today (not yet flushed) from the Hub.
+		// Closed days from D1; today (not yet flushed) from the Hub. Days are local to Settings → Timezone.
+		const today = dayKey(Date.now(), zoneOrUtc(await getSetting(c.env.DB, "timezone")));
 		const r = await c.env.DB.prepare("SELECT SUM(up + degraded) up, SUM(down) down FROM monitor_daily WHERE monitor_id = ? AND day > ? AND day < ?")
-			.bind(m.id, utcDay(Date.now() - days * 86_400_000), utcDay(Date.now()))
+			.bind(m.id, addDays(today, -days), today)
 			.first<{ up: number | null; down: number | null }>();
 		const up = (r?.up ?? 0) + (m.today ? m.today.up + m.today.degraded : 0);
 		const t = up + (r?.down ?? 0) + (m.today?.down ?? 0);

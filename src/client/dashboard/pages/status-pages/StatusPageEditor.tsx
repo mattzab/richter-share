@@ -74,6 +74,8 @@ function settingsOf(p: StatusPage): Settings {
 		show_system_uptime: p.show_system_uptime,
 		show_system_cpu: p.show_system_cpu ?? true,
 		show_mobile_sparklines: p.show_mobile_sparklines ?? true,
+		show_total: p.show_total ?? false,
+		show_uptime_stats: p.show_uptime_stats ?? false,
 	};
 }
 
@@ -243,6 +245,18 @@ export function StatusPageEditor({ id }: { id: string }) {
 								description="On phones, show sparklines on their own row under each name. Off hides them there."
 								checked={settings.show_mobile_sparklines !== false}
 								onCheckedChange={(v) => set("show_mobile_sparklines", v)}
+							/>
+							<SwitchRow
+								label="Show Total"
+								description="One extra row at the top combining every item on this page into a single set of 90-day bars. No sparkline."
+								checked={!!settings.show_total}
+								onCheckedChange={(v) => set("show_total", v)}
+							/>
+							<SwitchRow
+								label="Show uptime stats on click"
+								description="On the public page, clicking an item's name shows its 24h, 7d, 30d, and 90d uptime. A site link, if enabled, stays as a separate icon."
+								checked={!!settings.show_uptime_stats}
+								onCheckedChange={(v) => set("show_uptime_stats", v)}
 							/>
 						</div>
 					</Card>

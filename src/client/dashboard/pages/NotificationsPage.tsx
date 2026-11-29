@@ -1,5 +1,5 @@
-import { NOTIFICATION_FIELDS, type NotificationChannel, type NotificationLogEntry, type NotificationType } from "@shared/types";
-import { Bell, CheckCircle2, Eye, EyeOff, History, Pencil, Plus, Send, Trash2, XCircle } from "lucide-react";
+import { NOTIFICATION_FIELDS, type NotificationChannel, type NotificationLogEntry, type NotificationType, type PushDevice } from "@shared/types";
+import { Bell, BellOff, BellRing, CheckCircle2, Eye, EyeOff, History, Pencil, Plus, Send, Smartphone, Trash2, XCircle } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { Link } from "wouter";
 import { admin, ApiError, errorMessage } from "@/api";
@@ -15,11 +15,13 @@ import { TableSkeleton } from "@/components/ui/skeleton";
 import { Switch, SwitchRow } from "@/components/ui/switch";
 import { useAction, useToast } from "@/components/ui/toast";
 import { formatDateTime } from "@/lib/format";
+import * as push from "@/lib/push";
 import { useApi, useDocumentTitle } from "@/lib/hooks";
 import { cn } from "@/lib/utils";
 import { useCanEdit } from "@/dashboard/role";
 
 const TYPE_LABEL: Record<NotificationType, string> = {
+	richter: "Richter (browser push)",
 	discord: "Discord",
 	slack: "Slack",
 	telegram: "Telegram",
@@ -77,7 +79,7 @@ export function NotificationsPage() {
 							)
 						}
 					>
-						Send alerts to Discord, Slack, Telegram, ntfy, Gotify, Pushover or any webhook when a monitor goes down or a server crosses a threshold.
+						Send alerts as notifications on this browser or your phone with the built-in Richter channel, or to Discord, Slack, Telegram, ntfy, Gotify, Pushover or any webhook when a monitor goes down or a server crosses a threshold.
 					</EmptyState>
 				</Card>
 			) : data ? (
@@ -176,7 +178,7 @@ function ChannelDialog({ value, onClose, onSaved }: { value: NotificationChannel
 		if (value == null) return;
 		setErrors({});
 		setReveal({});
-		setD(value === "new" ? { name: "", type: "discord", config: {}, enabled: true, apply_default: false } : { name: value.name, type: value.type, config: { ...value.config }, enabled: value.enabled, apply_default: value.apply_default });
+		setD(value === "new" ? { name: "", type: "richter", config: {}, enabled: true, apply_default: false } : { name: value.name, type: value.type, config: { ...value.config }, enabled: value.enabled, apply_default: value.apply_default });
 	}, [value]);
 
 	if (!d) return null;
@@ -214,7 +216,7 @@ function ChannelDialog({ value, onClose, onSaved }: { value: NotificationChannel
 					<DialogBody className="space-y-4">
 						<div className="grid gap-4 sm:grid-cols-2">
 							<Field label="Name" error={errors.name}>
-								<Input value={d.name} onChange={(e) => setD({ ...d, name: e.target.value })} placeholder="Ops Discord" autoFocus />
+								<Input value={d.name} onChange={(e) => setD({ ...d, name: e.target.value })} placeholder={d.type === "richter" ? "Phone alerts" : "Ops Discord"} autoFocus />
 							</Field>
 							<Field label="Type">
 								<Select value={d.type} onChange={(e) => setD({ ...d, type: e.target.value as NotificationType })} disabled={value !== "new"}>
@@ -230,7 +232,7 @@ function ChannelDialog({ value, onClose, onSaved }: { value: NotificationChannel
 							const v = d.config[f.key] ?? "";
 							const setV = (val: string) => setD({ ...d, config: { ...d.config, [f.key]: val } });
 							return (
-								<Field key={`${d.type}-${f.key}`} label={`${f.label}${f.required ? "" : " (optional)"}`} error={errors[f.key]}>
+								<Field key={`${d.type}-${f.key}`} label={`${f.label}${f.required ? "" : " (optional)"}`} hint={f.hint} error={errors[f.key]}>
 									{f.key === "body_template" ? (
 										<Textarea value={v} onChange={(e) => setV(e.target.value)} placeholder={f.placeholder} rows={3} className="font-mono text-xs" />
 									) : (
@@ -258,6 +260,7 @@ function ChannelDialog({ value, onClose, onSaved }: { value: NotificationChannel
 								</Field>
 							);
 						})}
+						{d.type === "richter" && <PushDevices />}
 						{d.type === "webhook" && (
 							<p className="text-xs text-muted-foreground">
 								Template variables: <code className="font-mono">{"{{name}} {{status}} {{message}} {{url}} {{time}}"}</code>. Without a template the JSON event is posted.
@@ -280,6 +283,161 @@ function ChannelDialog({ value, onClose, onSaved }: { value: NotificationChannel
 				</form>
 			</DialogContent>
 		</Dialog>
+	);
+}
+
+/**
+ * Built-in "Richter" channel: register this browser/phone for Web Push, list registered devices,
+ * send a test. Devices receive alerts from every Richter channel; nothing to configure.
+ */
+function PushDevices() {
+	const toast = useToast();
+	const [state, setState] = useState<push.PushState>();
+	const [current, setCurrent] = useState<string | null>(null);
+	const [perm, setPerm] = useState(push.permission());
+	const [busy, setBusy] = useState<string | null>(null);
+
+	const load = useCallback(async () => {
+		try {
+			const [s, id] = await Promise.all([admin.get<push.PushState>("/push"), push.currentDeviceId().catch(() => null)]);
+			setState(s);
+			setCurrent(id);
+		} catch (e) {
+			toast.error("Could not load devices", errorMessage(e));
+		}
+	}, [toast]);
+	useEffect(() => {
+		load();
+	}, [load]);
+
+	const act = async (key: string, fn: () => Promise<PushDevice[] | void>, ok?: string) => {
+		setBusy(key);
+		try {
+			const devices = await fn();
+			if (devices) setState((s) => (s ? { ...s, devices } : s));
+			setCurrent(await push.currentDeviceId().catch(() => null));
+			if (ok) toast.success(ok);
+		} catch (e) {
+			toast.error("Notifications", errorMessage(e));
+		} finally {
+			setPerm(push.permission());
+			setBusy(null);
+		}
+	};
+
+	const devices = state?.devices ?? [];
+	const here = !!current && devices.some((x) => x.id === current);
+	const needsHomeScreen = push.isIOS() && !push.isStandalone();
+
+	return (
+		<div className="space-y-3 rounded-lg border p-3">
+			<div className="flex flex-wrap items-center justify-between gap-2">
+				<div className="text-sm">
+					{perm === "unsupported" ? (
+						<span className="text-muted-foreground">
+							{needsHomeScreen ? "On iPhone and iPad, add Richter to your Home Screen first (steps below)." : "This browser can't receive push notifications."}
+						</span>
+					) : perm === "denied" ? (
+						<span className="text-destructive">Notifications are blocked for this site. Allow them in your browser's site settings, then reload.</span>
+					) : here ? (
+						<span className="inline-flex items-center gap-1.5 font-medium text-emerald-500">
+							<BellRing className="size-4" /> This device is receiving notifications
+						</span>
+					) : (
+						<span className="text-muted-foreground">This device isn't receiving notifications yet.</span>
+					)}
+				</div>
+				{perm !== "unsupported" && perm !== "denied" && state &&
+					(here ? (
+						<Button variant="outline" size="sm" loading={busy === "off"} onClick={() => act("off", push.disable, "Notifications turned off on this device")}>
+							<BellOff /> Turn off on this device
+						</Button>
+					) : (
+						<Button size="sm" loading={busy === "on"} onClick={() => act("on", () => push.enable(state.public_key), "Notifications enabled on this device")}>
+							<Bell /> Enable notifications on this device
+						</Button>
+					))}
+			</div>
+
+			<div>
+				<div className="mb-1 text-xs font-medium text-muted-foreground">Devices ({devices.length})</div>
+				{!state ? (
+					<div className="text-xs text-muted-foreground">Loading…</div>
+				) : devices.length === 0 ? (
+					<div className="text-xs text-muted-foreground">No devices yet.</div>
+				) : (
+					<ul className="divide-y rounded-md border">
+						{devices.map((x) => (
+							<li key={x.id} className="flex items-center gap-2 px-2.5 py-1.5 text-sm">
+								<Smartphone className="size-4 shrink-0 text-muted-foreground" />
+								<div className="min-w-0 flex-1">
+									<div className="truncate">
+										{x.label} {x.id === current && <Badge className="ml-1">This device</Badge>}
+									</div>
+									<div className="truncate text-xs text-muted-foreground">
+										Added {formatDateTime(x.created_at)}
+										{x.created_by ? ` by ${x.created_by}` : ""}
+									</div>
+								</div>
+								<Button
+									variant="ghost"
+									size="icon-sm"
+									className="hover:text-destructive"
+									aria-label={`Remove ${x.label}`}
+									loading={busy === `rm-${x.id}`}
+									onClick={() =>
+										act(
+											`rm-${x.id}`,
+											async () => (x.id === current ? push.disable() : (await admin.del<{ devices: PushDevice[] }>(`/push/devices/${x.id}`)).devices),
+											"Device removed",
+										)
+									}
+								>
+									<Trash2 />
+								</Button>
+							</li>
+						))}
+					</ul>
+				)}
+			</div>
+
+			<Button
+				variant="outline"
+				size="sm"
+				disabled={!devices.length}
+				loading={busy === "test"}
+				onClick={async () => {
+					setBusy("test");
+					try {
+						const r = await admin.post<{ ok: boolean; error?: string; sent?: number; devices: PushDevice[] }>("/push/test");
+						setState((s) => (s ? { ...s, devices: r.devices } : s));
+						if (r.ok) toast.success("Test notification sent", `Delivered to ${r.sent} device${r.sent === 1 ? "" : "s"}.`);
+						else toast.error("Test failed", r.error);
+					} catch (e) {
+						toast.error("Test failed", errorMessage(e));
+					} finally {
+						setBusy(null);
+					}
+				}}
+			>
+				<Send /> Send test notification
+			</Button>
+
+			<div className="space-y-1 border-t pt-3 text-xs text-muted-foreground">
+				<p className="font-medium text-foreground">On a phone</p>
+				<p>
+					<span className="font-medium">iPhone / iPad:</span> open Richter in Safari, tap Share, then Add to Home Screen. Open Richter from the new icon and tap Enable notifications there
+					(iOS 16.4 or later; iOS only delivers notifications to Home Screen apps).
+				</p>
+				<p>
+					<span className="font-medium">Android:</span> in Chrome, tap ⋮ and choose Add to Home screen or Install app. Open Richter from the icon and tap Enable notifications (it also works in a browser
+					tab, but the installed app is more reliable).
+				</p>
+				<p>
+					<span className="font-medium">Computer:</span> just tap Enable notifications. Every registered device gets alerts from all Richter channels.
+				</p>
+			</div>
+		</div>
 	);
 }
 

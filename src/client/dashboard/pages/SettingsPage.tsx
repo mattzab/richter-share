@@ -117,7 +117,7 @@ export function SettingsPage() {
 								<Field label="Site title">
 									<Input value={title} onChange={(e) => setTitle(e.target.value)} />
 								</Field>
-								<Field label="Timezone" hint={`Used for daily rollups shown in notifications. Your browser: ${Intl.DateTimeFormat().resolvedOptions().timeZone}`}>
+								<Field label="Timezone" hint={`Days start at midnight here: status page bars, daily uptime and heartbeat midnight resets. Your browser: ${Intl.DateTimeFormat().resolvedOptions().timeZone}`}>
 									<Select value={tz} onChange={(e) => setTz(e.target.value)}>
 										{!zones.includes(tz) && <option value={tz}>{tz}</option>}
 										{zones.map((z) => (

@@ -193,7 +193,7 @@ export interface HttpConfig {
 }
 export interface TcpConfig { host: string; port: number }
 export interface DnsConfig { name: string; record_type?: string; expected?: string[]; resolver?: string }
-export interface HeartbeatConfig { period_s: number; grace_s: number }
+export interface HeartbeatConfig { period_s: number; grace_s: number; reset?: "period" | "midnight" }
 export interface DomainConfig { domain: string; warn_days?: number }
 export interface SystemMonitorConfig { system_id: string }
 export interface ContainerMonitorConfig { system_id: string; container_name: string }
@@ -268,7 +268,7 @@ export interface CheckNowResult { ok: boolean; status: MonitorStatus; latency_ms
 
 // ---- Notifications ----------------------------------------------------------
 
-export type NotificationType = "discord" | "slack" | "telegram" | "ntfy" | "gotify" | "pushover" | "webhook";
+export type NotificationType = "richter" | "discord" | "slack" | "telegram" | "ntfy" | "gotify" | "pushover" | "webhook";
 export interface NotificationChannel {
 	id: string;
 	name: string;
@@ -295,8 +295,18 @@ export interface NotificationLogEntry {
 	ok: boolean;
 	error: string | null;
 }
+/** A browser or phone registered for the built-in "richter" push channel. */
+export interface PushDevice {
+	/** Hash of the push endpoint (the endpoint itself never leaves the server). */
+	id: string;
+	label: string;
+	created_by: string | null;
+	created_at: number;
+}
 /** Field definitions per channel type, so the UI can render forms generically. */
-export const NOTIFICATION_FIELDS: Record<NotificationType, { key: string; label: string; required?: boolean; secret?: boolean; placeholder?: string }[]> = {
+export const NOTIFICATION_FIELDS: Record<NotificationType, { key: string; label: string; required?: boolean; secret?: boolean; placeholder?: string; hint?: string }[]> = {
+	// Built-in browser push: nothing to configure, devices register from the channel dialog.
+	richter: [],
 	discord: [{ key: "webhook_url", label: "Webhook URL", required: true, secret: true }],
 	slack: [{ key: "webhook_url", label: "Webhook URL", required: true, secret: true }],
 	telegram: [
@@ -317,6 +327,7 @@ export const NOTIFICATION_FIELDS: Record<NotificationType, { key: string; label:
 	pushover: [
 		{ key: "user_key", label: "User key", required: true, secret: true },
 		{ key: "app_token", label: "App token", required: true, secret: true },
+		{ key: "device", label: "Device", placeholder: "iphone,desktop", hint: "Leave blank to send to all devices" },
 	],
 	webhook: [
 		{ key: "url", label: "URL", required: true },
@@ -352,6 +363,10 @@ export interface StatusPage {
 	show_system_cpu?: boolean;
 	/** Phones (< 640 px) show sparklines on their own row under the name (default on); off hides them there. */
 	show_mobile_sparklines?: boolean;
+	/** One extra "Total" row at the top: every displayed item combined into one 90-day bar row (default off). */
+	show_total?: boolean;
+	/** Clicking an item's name on the public page shows 24h / 7d / 30d / 90d uptime (default off). */
+	show_uptime_stats?: boolean;
 	published: boolean;
 	is_default: boolean;
 	accent_color: string | null;
@@ -411,6 +426,18 @@ export interface Settings {
 // ---- Public status page render model ---------------------------------------
 
 export interface DayBar { day: string; uptime: number | null; incidents: number }
+/** A Total-row day: `uptime` is the average of the items with data, `worst` the lowest (colors the bar). */
+export interface TotalDayBar extends DayBar { worst: number | null; issues: string[] }
+/** The optional "Total" row (page setting show_total): all displayed items combined, bars only. */
+export interface PublicTotal {
+	name: string;
+	/** Worst current status of the displayed items. */
+	status: "up" | "degraded" | "down" | "maintenance";
+	uptime_90d: number | null;
+	/** Sum of the items' 90-day incidents. */
+	incidents: number;
+	bars: TotalDayBar[]; // 90 entries, oldest first ([] when the page hides uptime bars)
+}
 export interface PublicItem {
 	kind: "monitor" | "system";
 	id: string;
@@ -419,6 +446,10 @@ export interface PublicItem {
 	url: string | null; // link for http monitors
 	type: MonitorType | "system";
 	uptime_90d: number | null;
+	/** Same formulas as the dashboard monitor uptime cards. Always present for visible items (null when there is no data). */
+	uptime_24h?: number | null;
+	uptime_7d?: number | null;
+	uptime_30d?: number | null;
 	bars: DayBar[]; // 90 entries, oldest first
 	latency?: { ts: number; ms: number }[]; // last 24h, sampled (only if show_latency)
 	cpu?: { ts: number; pct: number }[]; // systems: last 24h CPU %, 15-minute averages (only if show_system_cpu)
@@ -426,9 +457,11 @@ export interface PublicItem {
 	tags?: string[];
 }
 export interface PublicPage {
-	page: Pick<StatusPage, "slug" | "title" | "description" | "logo_url" | "footer_text" | "show_uptime_bars" | "show_latency" | "show_tags" | "accent_color" | "custom_css"> & { show_mobile_sparklines?: boolean };
+	page: Pick<StatusPage, "slug" | "title" | "description" | "logo_url" | "footer_text" | "show_uptime_bars" | "show_latency" | "show_tags" | "accent_color" | "custom_css"> & { show_mobile_sparklines?: boolean; show_total?: boolean; show_uptime_stats?: boolean };
 	overall: "operational" | "degraded" | "partial" | "major" | "maintenance";
 	groups: { name: string; items: PublicItem[] }[];
+	/** Present only when the page has show_total on. */
+	total?: PublicTotal;
 	announcements: Pick<Announcement, "id" | "title" | "body" | "severity" | "created_at" | "ends_at">[];
 	maintenances: Pick<Maintenance, "id" | "title" | "description" | "starts_at" | "ends_at" | "active" | "next_start">[];
 	incidents: { id: string; name: string; started_at: number; resolved_at: number | null; cause: string | null }[];

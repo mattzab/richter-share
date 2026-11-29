@@ -1,13 +1,14 @@
 import { DurableObject } from "cloudflare:workers";
 import type { CheckPoint, HeartbeatConfig, HttpConfig, MonitorStatus } from "../shared/types";
 import { getHubKey } from "./beszel/keys";
-import { addEvent, ensureSchema, newId, parseJson } from "./db";
+import { addEvent, ensureSchema, getSetting, newId, parseJson } from "./db";
 import type { Env } from "./env";
 import { notify } from "./notify";
 import { buildPublicPage, pageFor, pageGraceMs, pageSystemStatus, type PageSource } from "./public-page";
 import { seedOnce } from "./seed";
 import type { CheckResult } from "./monitors/checks";
-import { ACTIVE_COST, formatDuration, latestContainers, RANK, runCheck, systemOf, utcDay, type MonitorRow } from "./monitors/engine";
+import { addDays, dayKey, dayStart, zoneOrUtc } from "./monitors/days";
+import { ACTIVE_COST, formatDuration, latestContainers, localDay, RANK, runCheck, systemOf, type MonitorRow } from "./monitors/engine";
 import { addLatency, DAY, decodeBucket, encodeBucket, HOUR, hourOf, LAT_SLOT_MS, type LatSlot } from "./monitors/history";
 import { toMaintenance, type MaintenanceRow } from "./monitors/maintenance";
 import { nextState } from "./monitors/state";
@@ -74,7 +75,10 @@ interface SysAcct {
 
 interface HubState {
 	v: 1;
+	/** Current day key (YYYY-MM-DD) in `tz`. */
 	day: string;
+	/** Timezone `day` is counted in (absent in snapshots from before local days: UTC). */
+	tz?: string;
 	hour: number;
 	live: Record<string, Live>;
 	bucket: Record<string, CheckPoint[]>;
@@ -100,6 +104,7 @@ interface Cfg {
 	at: number;
 	monitors: MonitorRow[];
 	maint: MaintenanceRow[];
+	timezone: string;
 }
 
 interface Hist {
@@ -116,6 +121,8 @@ export interface HubView {
 	/** Today's counts per monitor, heartbeat time not yet attributed included. */
 	today: Record<string, DayCounts>;
 	yesterday: Record<string, DayCounts>;
+	/** Timezone the days are counted in (Settings → Timezone). */
+	timezone: string;
 }
 
 export interface PingReply {
@@ -252,28 +259,36 @@ export class Hub extends DurableObject<Env> {
 		const stored = this.savedPing.get(m.id) ?? null;
 		if (stored == null || prev == null) return true;
 		if (now - stored >= SNAPSHOT_MS) return true;
-		const period = parseJson<HeartbeatConfig>(m.config, { period_s: 3600, grace_s: 300 }).period_s * 1000;
+		const cfg = parseJson<HeartbeatConfig>(m.config, { period_s: 3600, grace_s: 300 });
+		// A midnight-reset ping must be persisted if it is the first of the local calendar day,
+		// or a restart would forget it and the monitor would flip back to up until the next ping.
+		if (cfg.reset === "midnight") {
+			const tz = this.cfg?.timezone ?? "UTC";
+			return localDay(now, tz) !== localDay(stored, tz);
+		}
+		const period = cfg.period_s * 1000;
 		return now + (now - prev) + PING_SLACK_MS - stored > period;
 	}
 
 	/** Build state from D1: hot columns from monitors, today's monitor_daily, and the last 48 h of buckets. */
 	private async seed(now: number): Promise<void> {
 		await this.loadCfg(now, true, false);
-		const day = utcDay(now);
+		const tz = this.tz;
+		const day = dayKey(now, tz);
 		const hour = hourOf(now);
 		const [daily, buckets, sysDaily] = await this.db.batch([
 			this.db.prepare("SELECT * FROM monitor_daily WHERE day = ?").bind(day),
 			this.db.prepare("SELECT monitor_id, hour, data FROM check_buckets WHERE hour >= ? ORDER BY monitor_id, hour").bind(hour - 48 * HOUR),
 			this.db.prepare("SELECT * FROM system_daily WHERE day = ?").bind(day),
 		]);
-		const st: HubState = { v: 1, day, hour, live: {}, bucket: {}, recent: {}, daily: {}, lat: {}, sys: {}, sysDaily: {}, outbox: {}, retention: null };
+		const st: HubState = { v: 1, day, tz, hour, live: {}, bucket: {}, recent: {}, daily: {}, lat: {}, sys: {}, sysDaily: {}, outbox: {}, retention: null };
 		const samples = new Map<string, CheckPoint[]>();
 		for (const b of buckets.results as { monitor_id: string; hour: number; data: string }[]) {
 			const list = samples.get(b.monitor_id) ?? [];
 			list.push(...decodeBucket(b.hour, b.data));
 			samples.set(b.monitor_id, list);
 		}
-		const midnight = Math.floor(now / DAY) * DAY;
+		const midnight = dayStart(now, tz);
 		for (const m of this.cfg!.monitors) {
 			const l = liveFromRow(m);
 			const pts = (samples.get(m.id) ?? []).sort((a, b) => a.ts - b.ts);
@@ -307,7 +322,9 @@ export class Hub extends DurableObject<Env> {
 			this.db.prepare("SELECT * FROM monitors ORDER BY sort, name COLLATE NOCASE"),
 			this.db.prepare("SELECT * FROM maintenances"),
 		]);
-		this.cfg = { at: now, monitors: mons.results as MonitorRow[], maint: maint.results as MaintenanceRow[] };
+		const timezone = zoneOrUtc(await getSetting(this.db, "timezone"));
+		this.cfg = { at: now, monitors: mons.results as MonitorRow[], maint: maint.results as MaintenanceRow[], timezone };
+		if (sync && this.s && (this.S.tz ?? "UTC") !== timezone) await this.switchZone(now);
 		if (sync && this.s) {
 			const ids = new Set(this.cfg.monitors.map((m) => m.id));
 			for (const m of this.cfg.monitors) this.S.live[m.id] ??= liveFromRow(m);
@@ -317,6 +334,27 @@ export class Hub extends DurableObject<Env> {
 				for (const k of Object.keys(this.S.outbox)) if (k.split(":")[1] === id) delete this.S.outbox[k];
 			}
 		}
+	}
+
+	/** Settings timezone, validated (UTC when unset). */
+	private get tz(): string {
+		return this.cfg?.timezone ?? "UTC";
+	}
+
+	/**
+	 * The timezone setting changed (or this snapshot predates local days): write today's counters
+	 * under the old day key, then rebuild state for the new local day from D1. Days already
+	 * written keep their keys. Runs once per change.
+	 */
+	private async switchZone(now: number): Promise<void> {
+		const from = this.S.tz ?? "UTC";
+		for (const id of Object.keys(this.S.live)) this.queueMonitor(id);
+		this.queueSystems();
+		if (!(await this.flush())) return; // D1 hiccup: try again on the next config read
+		console.log(`hub: days now counted in ${this.tz} (was ${from})`);
+		await this.seed(now);
+		await this.ctx.storage.delete("hist");
+		await this.save();
 	}
 
 	private maintenance(now: number) {
@@ -331,11 +369,11 @@ export class Hub extends DurableObject<Env> {
 		return { monitors, systems, list };
 	}
 
-	/** 90 days of monitor_daily before today, re-read from D1 once per UTC day. */
+	/** 90 days of monitor_daily before today, re-read from D1 once per (local) day. */
 	private async ensureHist(now: number): Promise<Hist> {
-		const day = utcDay(now);
+		const day = dayKey(now, this.tz);
 		if (this.hist?.day === day && this.hist.sys) return this.hist;
-		const from = utcDay(now - 90 * DAY);
+		const from = addDays(day, -90);
 		const [r, sys] = await this.db.batch([
 			this.db.prepare("SELECT * FROM monitor_daily WHERE day >= ? AND day < ?").bind(from, day),
 			this.db.prepare("SELECT * FROM system_daily WHERE day >= ? AND day < ?").bind(from, day),
@@ -356,7 +394,7 @@ export class Hub extends DurableObject<Env> {
 	/** Attribute [from, to) (capped) to `status` in today's counters. */
 	private addMinutes(id: string, status: number, from: number, to: number, cap: number): void {
 		const d = this.dayOf(id);
-		for (const [day, mins] of minutesByDay(Math.max(from, to - cap), to)) if (day === this.S.day && mins > 0) d[COLS[status] ?? "up"] += mins;
+		for (const [day, mins] of minutesByDay(Math.max(from, to - cap), to, this.tz)) if (day === this.S.day && mins > 0) d[COLS[status] ?? "up"] += mins;
 	}
 
 	private queueMonitor(id: string): void {
@@ -416,11 +454,12 @@ export class Hub extends DurableObject<Env> {
 	private roll(now: number): void {
 		const S = this.S;
 		const hour = hourOf(now);
-		if (hour === S.hour) return;
-		const today = utcDay(now);
+		const today = dayKey(now, this.tz);
 		const newDay = today !== S.day;
+		// Local midnight is not always on the hour (UTC+5:30 and friends), so a new day rolls on its own.
+		if (hour === S.hour && !newDay) return;
 		if (newDay) {
-			const midnight = Math.floor(now / DAY) * DAY;
+			const midnight = dayStart(now, this.tz);
 			for (const m of this.cfg?.monitors ?? []) {
 				const l = S.live[m.id];
 				if (m.type !== "heartbeat" || m.paused || !l || l.acct_at == null || l.acct_status == null || l.acct_at >= midnight) continue;
@@ -434,7 +473,7 @@ export class Hub extends DurableObject<Env> {
 		}
 		for (const id of Object.keys(S.live)) this.queueMonitor(id);
 		this.queueSystems();
-		S.bucket = {};
+		if (hour !== S.hour) S.bucket = {};
 		if (newDay) {
 			S.daily = {};
 			S.sysDaily = {};
@@ -461,7 +500,7 @@ export class Hub extends DurableObject<Env> {
 			if (edge < to) segs.push(["down", Math.max(edge, from), to]);
 		} else segs.push([a.status, from, to]);
 		const d = this.sysDay(id);
-		for (const [col, f, t] of segs) for (const [day, mins] of minutesByDay(f, t)) if (day === this.S.day && mins > 0) d[col] = (d[col] ?? 0) + mins;
+		for (const [col, f, t] of segs) for (const [day, mins] of minutesByDay(f, t, this.tz)) if (day === this.S.day && mins > 0) d[col] = (d[col] ?? 0) + mins;
 	}
 
 	private sysDay(id: string): SysDay {
@@ -545,10 +584,10 @@ export class Hub extends DurableObject<Env> {
 		}
 		const rec = (S.recent[m.id] ??= []);
 		const last = rec[rec.length - 1];
-		// Heartbeat history stays sparse as before: a sample only on a status change, a new UTC day,
+		// Heartbeat history stays sparse as before: a sample only on a status change, a new (local) day,
 		// latency data, or once per HB_FLUSH_MS.
 		const unchanged =
-			m.type === "heartbeat" && last && last.status === s.check_status && !s.transition && utcDay(last.ts) === utcDay(now) && now - last.ts < HB_FLUSH_MS && latency == null;
+			m.type === "heartbeat" && last && last.status === s.check_status && !s.transition && dayKey(last.ts, this.tz) === dayKey(now, this.tz) && now - last.ts < HB_FLUSH_MS && latency == null;
 		if (!unchanged) {
 			const p: CheckPoint = { ts: now, status: s.check_status, latency_ms: latency, message: s.message };
 			(S.bucket[m.id] ??= []).push(p);
@@ -661,7 +700,7 @@ export class Hub extends DurableObject<Env> {
 				const sys = systemOf(m);
 				return maint.monitors.has(m.id) || (m.parent_id != null && maint.monitors.has(m.parent_id)) || (sys != null && maint.systems.has(sys));
 			};
-			const deps = { system: (id: string) => sysMap.get(id) ?? null, containers: (id: string) => latestContainers(this.env, id) };
+			const deps = { system: (id: string) => sysMap.get(id) ?? null, containers: (id: string) => latestContainers(this.env, id), timezone: this.cfg!.timezone };
 			let ran = 0;
 			const worker = async () => {
 				for (let m = queue.shift(); m; m = queue.shift()) {
@@ -714,7 +753,7 @@ export class Hub extends DurableObject<Env> {
 		}
 	}
 
-	/** Daily D1 retention, run on the first tick of each UTC day. */
+	/** Daily D1 retention, run on the first tick of each (local) day. */
 	private async retention(now: number): Promise<void> {
 		if (this.S.retention === this.S.day) return;
 		try {
@@ -722,8 +761,8 @@ export class Hub extends DurableObject<Env> {
 				this.db.prepare("DELETE FROM check_buckets WHERE hour < ?").bind(hourOf(now - 7 * DAY)),
 				this.db.prepare("DELETE FROM events WHERE ts < ?").bind(now - 90 * DAY),
 				this.db.prepare("DELETE FROM notification_log WHERE ts < ?").bind(now - 90 * DAY),
-				this.db.prepare("DELETE FROM monitor_daily WHERE day < ?").bind(utcDay(now - 400 * DAY)),
-				this.db.prepare("DELETE FROM system_daily WHERE day < ?").bind(utcDay(now - 400 * DAY)),
+				this.db.prepare("DELETE FROM monitor_daily WHERE day < ?").bind(addDays(this.S.day, -400)),
+				this.db.prepare("DELETE FROM system_daily WHERE day < ?").bind(addDays(this.S.day, -400)),
 				this.db.prepare("DELETE FROM incidents WHERE resolved_at IS NOT NULL AND resolved_at < ?").bind(now - 400 * DAY),
 			]);
 			this.S.retention = this.S.day;
@@ -766,8 +805,8 @@ export class Hub extends DurableObject<Env> {
 
 	private todayCounts(now: number): Record<string, DayCounts> {
 		const S = this.S;
-		const sameDay = S.day === utcDay(now);
-		const midnight = Math.floor(now / DAY) * DAY;
+		const sameDay = S.day === dayKey(now, this.tz);
+		const midnight = dayStart(now, this.tz);
 		const out: Record<string, DayCounts> = {};
 		for (const m of this.cfg?.monitors ?? []) {
 			const d = { ...(sameDay ? (S.daily[m.id] ?? zeroDay()) : zeroDay()) };
@@ -787,10 +826,10 @@ export class Hub extends DurableObject<Env> {
 		const now = Date.now();
 		await this.loadCfg(now);
 		const hist = await this.ensureHist(now);
-		const yday = utcDay(now - DAY);
+		const yday = addDays(dayKey(now, this.tz), -1);
 		const yesterday: Record<string, DayCounts> = {};
 		for (const r of hist.rows) if (r.day === yday) yesterday[r.monitor_id] = { up: r.up, down: r.down, degraded: r.degraded, maint: r.maint, latency_sum: r.latency_sum, latency_n: r.latency_n };
-		return { now, live: this.S.live, recent: this.S.recent, today: this.todayCounts(now), yesterday };
+		return { now, live: this.S.live, recent: this.S.recent, today: this.todayCounts(now), yesterday, timezone: this.tz };
 	}
 
 	/** One monitor's live columns and today's counts (badges). */
@@ -828,10 +867,11 @@ export class Hub extends DurableObject<Env> {
 			const today = this.todayCounts(now);
 			const byId = new Map(this.cfg!.monitors.map((m) => [m.id, m]));
 			const src: PageSource = {
+				timezone: this.tz,
 				monitors: (ids) => ids.map((id) => byId.get(id)).filter((m): m is MonitorRow => !!m).map((m) => overlay(m, this.S.live[m.id])),
 				daily: (ids, fromDay, t) => {
 					const set = new Set(ids);
-					const day = utcDay(t);
+					const day = dayKey(t, this.tz);
 					const rows = hist.rows.filter((r) => set.has(r.monitor_id) && r.day >= fromDay && r.day < day);
 					for (const id of ids) if (today[id]) rows.push({ monitor_id: id, day, ...today[id] });
 					return rows;
@@ -858,7 +898,7 @@ export class Hub extends DurableObject<Env> {
 				},
 				systemDaily: (ids, fromDay, t) => {
 					const set = new Set(ids);
-					const day = utcDay(t);
+					const day = dayKey(t, this.tz);
 					const rows = (hist.sys ?? []).filter((r) => set.has(r.system_id) && r.day >= fromDay && r.day < day);
 					for (const id of ids) {
 						const d = this.S.sysDaily[id];

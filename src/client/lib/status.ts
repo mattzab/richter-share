@@ -88,3 +88,13 @@ export const CHART_COLORS = [
 	"#8b5cf6", "#0ea5e9", "#10b981", "#f59e0b", "#ef4444", "#ec4899",
 	"#14b8a6", "#6366f1", "#84cc16", "#f97316", "#06b6d4", "#a855f7",
 ];
+
+/** Color for an uptime percentage tile or cell. */
+export function uptimeColor(v: number | null | undefined): string {
+	if (v == null) return "text-muted-foreground";
+	if (v >= 99.9) return "text-emerald-600 dark:text-emerald-400";
+	if (v >= 99) return "text-lime-600 dark:text-lime-400";
+	if (v >= 95) return "text-amber-600 dark:text-amber-400";
+	return "text-red-600 dark:text-red-400";
+}
+
