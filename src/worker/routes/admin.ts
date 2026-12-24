@@ -877,13 +877,14 @@ const pageSchema = z.object({
 	show_mobile_sparklines: bool.optional(),
 	show_total: bool.optional(),
 	show_uptime_stats: bool.optional(),
+	show_total_uptime_stats: bool.optional(),
 	published: bool.optional(),
 	is_default: bool.optional(),
 	accent_color: z.string().max(20).nullable().optional(),
 	custom_css: z.string().max(20000).nullable().optional(),
 });
-/** status_pages.show_system_uptime / show_system_cpu / show_mobile_sparklines / show_total / show_uptime_stats (later migrations) are read here rather than in mappers.toPage. */
-type PageRowX = PageRow & { show_system_uptime?: number; show_system_cpu?: number; show_mobile_sparklines?: number; show_total?: number; show_uptime_stats?: number };
+/** status_pages.show_system_uptime / show_system_cpu / show_mobile_sparklines / show_total / show_uptime_stats / show_total_uptime_stats (later migrations) are read here rather than in mappers.toPage. */
+type PageRowX = PageRow & { show_system_uptime?: number; show_system_cpu?: number; show_mobile_sparklines?: number; show_total?: number; show_uptime_stats?: number; show_total_uptime_stats?: number };
 const pageOut = (env: Env, r: PageRow) => ({
 	...toPage(env, r),
 	show_system_uptime: !!(r as PageRowX).show_system_uptime,
@@ -891,6 +892,7 @@ const pageOut = (env: Env, r: PageRow) => ({
 	show_mobile_sparklines: ((r as PageRowX).show_mobile_sparklines ?? 1) !== 0,
 	show_total: !!(r as PageRowX).show_total,
 	show_uptime_stats: !!(r as PageRowX).show_uptime_stats,
+	show_total_uptime_stats: !!(r as PageRowX).show_total_uptime_stats,
 });
 const getPage = (env: Env, id: string) => env.DB.prepare("SELECT * FROM status_pages WHERE id = ?").bind(id).first<PageRow>();
 
@@ -905,10 +907,10 @@ async function writePage(env: Env, id: string, b: z.infer<typeof pageSchema>, cu
 	if (b.is_default) await env.DB.prepare("UPDATE status_pages SET is_default = 0 WHERE id != ?").bind(id).run();
 	await env.DB.prepare(
 		`INSERT INTO status_pages(id, slug, title, description, logo_url, custom_domain, footer_text, layout, show_uptime_bars, show_latency,
-		  show_tags, show_system_uptime, show_system_cpu, show_mobile_sparklines, show_total, show_uptime_stats, published, is_default, accent_color, custom_css, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		  show_tags, show_system_uptime, show_system_cpu, show_mobile_sparklines, show_total, show_uptime_stats, show_total_uptime_stats, published, is_default, accent_color, custom_css, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(id) DO UPDATE SET slug = excluded.slug, title = excluded.title, description = excluded.description, logo_url = excluded.logo_url,
 		  custom_domain = excluded.custom_domain, footer_text = excluded.footer_text, layout = excluded.layout, show_uptime_bars = excluded.show_uptime_bars,
-		  show_latency = excluded.show_latency, show_tags = excluded.show_tags, show_system_uptime = excluded.show_system_uptime, show_system_cpu = excluded.show_system_cpu, show_mobile_sparklines = excluded.show_mobile_sparklines, show_total = excluded.show_total, show_uptime_stats = excluded.show_uptime_stats, published = excluded.published, is_default = excluded.is_default,
+		  show_latency = excluded.show_latency, show_tags = excluded.show_tags, show_system_uptime = excluded.show_system_uptime, show_system_cpu = excluded.show_system_cpu, show_mobile_sparklines = excluded.show_mobile_sparklines, show_total = excluded.show_total, show_uptime_stats = excluded.show_uptime_stats, show_total_uptime_stats = excluded.show_total_uptime_stats, published = excluded.published, is_default = excluded.is_default,
 		  accent_color = excluded.accent_color, custom_css = excluded.custom_css`,
 	)
 		.bind(
@@ -928,6 +930,7 @@ async function writePage(env: Env, id: string, b: z.infer<typeof pageSchema>, cu
 			b.show_mobile_sparklines !== undefined ? b.show_mobile_sparklines : ((cur as PageRowX | null)?.show_mobile_sparklines ?? 1),
 			b.show_total !== undefined ? b.show_total : ((cur as PageRowX | null)?.show_total ?? 0),
 			b.show_uptime_stats !== undefined ? b.show_uptime_stats : ((cur as PageRowX | null)?.show_uptime_stats ?? 0),
+			b.show_total_uptime_stats !== undefined ? b.show_total_uptime_stats : ((cur as PageRowX | null)?.show_total_uptime_stats ?? 0),
 			v("published", b.published) ?? 1,
 			v("is_default", b.is_default) ?? 0,
 			v("accent_color", b.accent_color),

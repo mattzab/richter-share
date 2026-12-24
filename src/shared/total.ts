@@ -40,8 +40,13 @@ export function buildTotal(items: PublicItem[], fullBars: Map<string, DayBar[]>,
 		incidents += inc;
 		return { day, uptime: n ? sum / n : null, worst, incidents: inc, issues };
 	});
+	// Period stats: each is the average of the items that have that figure, the same way uptime_90d is averaged.
+	const avg = (k: "uptime_24h" | "uptime_7d" | "uptime_30d") => {
+		const xs = uniq.map((i) => i[k]).filter((u): u is number => u != null);
+		return xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : null;
+	};
 	const ups = uniq.map((i) => i.uptime_90d).filter((u): u is number => u != null);
 	const st = uniq.map((i) => i.status);
 	const status: PublicTotal["status"] = st.includes("down") ? "down" : st.includes("degraded") ? "degraded" : st.includes("maintenance") ? "maintenance" : "up";
-	return { name, status, uptime_90d: ups.length ? ups.reduce((a, b) => a + b, 0) / ups.length : null, incidents, bars };
+	return { name, status, uptime_90d: ups.length ? ups.reduce((a, b) => a + b, 0) / ups.length : null, uptime_24h: avg("uptime_24h"), uptime_7d: avg("uptime_7d"), uptime_30d: avg("uptime_30d"), incidents, bars };
 }

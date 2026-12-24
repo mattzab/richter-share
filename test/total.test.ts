@@ -54,4 +54,14 @@ describe("Total row", () => {
 		expect(buildTotal([a, { ...c, status: "maintenance" }], full, days).status).toBe("maintenance");
 		expect(buildTotal([a, { ...c, status: "paused" }], full, days).status).toBe("up");
 	});
+
+	it("averages the items' 24h / 7d / 30d uptime like the 90-day figure, counting a repeated item once", () => {
+		const x = { ...a, uptime_24h: 80, uptime_7d: 90, uptime_30d: null };
+		const y = { ...b, uptime_24h: 100, uptime_7d: null, uptime_30d: 95 };
+		const t = buildTotal([x, y, c, x], full, days);
+		expect(t.uptime_24h).toBeCloseTo(90, 6);
+		expect(t.uptime_7d).toBeCloseTo(90, 6);
+		expect(t.uptime_30d).toBeCloseTo(95, 6);
+		expect(buildTotal([a], full, days)).toMatchObject({ uptime_24h: null, uptime_7d: null, uptime_30d: null });
+	});
 });

@@ -440,6 +440,23 @@ describe("Hub", () => {
 		expect(on.groups[0].items).toHaveLength(1); // not added to the groups
 	});
 
+	it("adds Total 24h/7d/30d uptime averages and a show_total_uptime_stats toggle (default off)", async () => {
+		d1.sql
+			.prepare("INSERT INTO status_pages(id, slug, title, layout, show_total, is_default, created_at) VALUES ('p', 'main', 'Status', ?, 1, 1, ?)")
+			.run(JSON.stringify([{ name: "Jobs", items: [{ kind: "monitor", id: "hb" }] }]), T0);
+		await minute(3, true);
+		const get = async () => JSON.parse((await hubObj.publicPage("status.test", "main"))!);
+		const off = await get();
+		expect(off.page.show_total_uptime_stats).toBe(false);
+		const item = off.groups[0].items[0];
+		expect(off.total.uptime_24h).toBeCloseTo(item.uptime_24h, 8);
+		expect(off.total.uptime_7d).toBeCloseTo(item.uptime_7d, 8);
+		expect(off.total.uptime_30d).toBeCloseTo(item.uptime_30d, 8);
+		d1.sql.prepare("UPDATE status_pages SET show_total_uptime_stats = 1").run();
+		vi.advanceTimersByTime(61_000);
+		expect((await get()).page.show_total_uptime_stats).toBe(true);
+	});
+
 	it("always includes 24h/7d/30d/90d uptime on visible public items, from already-loaded daily rows", async () => {
 		const { periodUptime, uptime24h } = await import("../src/worker/monitors/uptime");
 		const today = "2026-10-30";

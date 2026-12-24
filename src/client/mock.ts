@@ -744,7 +744,7 @@ on("GET", `${A}/notification-log`, (_, __, q) => {
 on("GET", `${A}/status-pages`, () => pages.map((p) => ({ ...p, url: pageUrl(p) })));
 on("POST", `${A}/status-pages`, (_, b) => {
 	if (pages.some((p) => p.slug === b.slug)) throw new ApiError("slug already in use", 409, "slug");
-	const p: StatusPage = { id: id15(), description: null, logo_url: null, custom_domain: null, footer_text: null, layout: [], show_uptime_bars: true, show_latency: true, show_tags: false, show_system_uptime: false, show_system_cpu: true, show_mobile_sparklines: true, show_total: false, show_uptime_stats: false, published: true, is_default: false, accent_color: null, custom_css: null, created_at: now(), url: "", ...b };
+	const p: StatusPage = { id: id15(), description: null, logo_url: null, custom_domain: null, footer_text: null, layout: [], show_uptime_bars: true, show_latency: true, show_tags: false, show_system_uptime: false, show_system_cpu: true, show_mobile_sparklines: true, show_total: false, show_uptime_stats: false, show_total_uptime_stats: false, published: true, is_default: false, accent_color: null, custom_css: null, created_at: now(), url: "", ...b };
 	pages.push(p);
 	return { ...p, url: pageUrl(p) };
 });

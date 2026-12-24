@@ -155,6 +155,10 @@ ALTER TABLE status_pages ADD COLUMN show_total INTEGER NOT NULL DEFAULT 0
 	`
 ALTER TABLE status_pages ADD COLUMN show_uptime_stats INTEGER NOT NULL DEFAULT 0
 `,
+	// Status pages: click the Total row's name to show its 24h / 7d / 30d / 90d uptime (off by default).
+	`
+ALTER TABLE status_pages ADD COLUMN show_total_uptime_stats INTEGER NOT NULL DEFAULT 0
+`,
 ];
 
 let migratedIsolate = false;

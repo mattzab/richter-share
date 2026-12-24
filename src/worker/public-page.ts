@@ -230,6 +230,8 @@ export async function buildPublicPage(env: Env, row: PageRow, src: PageSource): 
 			show_mobile_sparklines: ((row as PageRow & { show_mobile_sparklines?: number }).show_mobile_sparklines ?? 1) !== 0,
 			show_total: showTotal,
 			show_uptime_stats: showStats,
+			// Default OFF (later migration): UI toggle only; the Total figures are always in the payload.
+			show_total_uptime_stats: !!(row as PageRow & { show_total_uptime_stats?: number }).show_total_uptime_stats,
 		},
 		overall,
 		groups,

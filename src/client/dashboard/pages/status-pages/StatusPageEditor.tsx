@@ -76,6 +76,7 @@ function settingsOf(p: StatusPage): Settings {
 		show_mobile_sparklines: p.show_mobile_sparklines ?? true,
 		show_total: p.show_total ?? false,
 		show_uptime_stats: p.show_uptime_stats ?? false,
+		show_total_uptime_stats: p.show_total_uptime_stats ?? false,
 	};
 }
 
@@ -257,6 +258,12 @@ export function StatusPageEditor({ id }: { id: string }) {
 								description="On the public page, clicking an item's name shows its 24h, 7d, 30d, and 90d uptime. A site link, if enabled, stays as a separate icon."
 								checked={!!settings.show_uptime_stats}
 								onCheckedChange={(v) => set("show_uptime_stats", v)}
+							/>
+							<SwitchRow
+								label="Show Total uptime stats on click"
+								description="On the public page, clicking the Total row's name shows its 24h, 7d, 30d, and 90d uptime (the average of the items). Needs Show Total."
+								checked={!!settings.show_total_uptime_stats}
+								onCheckedChange={(v) => set("show_total_uptime_stats", v)}
 							/>
 						</div>
 					</Card>

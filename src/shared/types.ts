@@ -367,6 +367,8 @@ export interface StatusPage {
 	show_total?: boolean;
 	/** Clicking an item's name on the public page shows 24h / 7d / 30d / 90d uptime (default off). */
 	show_uptime_stats?: boolean;
+	/** Clicking the Total row's name on the public page shows its 24h / 7d / 30d / 90d uptime (default off). */
+	show_total_uptime_stats?: boolean;
 	published: boolean;
 	is_default: boolean;
 	accent_color: string | null;
@@ -434,6 +436,10 @@ export interface PublicTotal {
 	/** Worst current status of the displayed items. */
 	status: "up" | "degraded" | "down" | "maintenance";
 	uptime_90d: number | null;
+	/** Averages of the items' 24h / 7d / 30d uptime, like uptime_90d (null when no item has data). */
+	uptime_24h?: number | null;
+	uptime_7d?: number | null;
+	uptime_30d?: number | null;
 	/** Sum of the items' 90-day incidents. */
 	incidents: number;
 	bars: TotalDayBar[]; // 90 entries, oldest first ([] when the page hides uptime bars)
@@ -457,7 +463,7 @@ export interface PublicItem {
 	tags?: string[];
 }
 export interface PublicPage {
-	page: Pick<StatusPage, "slug" | "title" | "description" | "logo_url" | "footer_text" | "show_uptime_bars" | "show_latency" | "show_tags" | "accent_color" | "custom_css"> & { show_mobile_sparklines?: boolean; show_total?: boolean; show_uptime_stats?: boolean };
+	page: Pick<StatusPage, "slug" | "title" | "description" | "logo_url" | "footer_text" | "show_uptime_bars" | "show_latency" | "show_tags" | "accent_color" | "custom_css"> & { show_mobile_sparklines?: boolean; show_total?: boolean; show_uptime_stats?: boolean; show_total_uptime_stats?: boolean };
 	overall: "operational" | "degraded" | "partial" | "major" | "maintenance";
 	groups: { name: string; items: PublicItem[] }[];
 	/** Present only when the page has show_total on. */

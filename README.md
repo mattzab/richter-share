@@ -111,6 +111,7 @@ Create pages under **Status pages**. A page can live at `https://<publicHost>/s/
 - **Sparklines on mobile** (on by default);
 - **Show Total** (off by default): one row at the top that combines every item into a single set of 90-day bars. Each day is colored by that day's worst item, and hovering shows the average uptime and which items had issues;
 - **Show uptime stats** (off by default): clicking an item's name shows its 24h / 7d / 30d / 90d uptime.
+- **Show Total uptime stats on click** (off by default): clicking the Total row's name shows its 24h / 7d / 30d / 90d uptime, each the average of the items, in the same tiles as an item.
 
 Per item, **Link to site** can be turned off so the site's address never appears on the public page, feed, badges or embeds.
 

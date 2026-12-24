@@ -149,7 +149,7 @@ export function StatusPageView({ path, slug, dashboardUrl }: { path: string; slu
 				<div className="space-y-5">
 					{data.total && (
 						<section className="status-group status-total overflow-hidden rounded-xl border bg-card shadow-xs">
-							<TotalRow total={data.total} />
+							<TotalRow total={data.total} showStats={!!page.show_total_uptime_stats} />
 						</section>
 					)}
 					{data.groups.map((g) => (
@@ -376,12 +376,28 @@ function ItemRow({
 const TOTAL_PILL: Record<PublicTotal["status"], AnyStatus> = { up: "up", degraded: "degraded", down: "down", maintenance: "maintenance" };
 
 /** The optional "Total" row: every item on the page combined. Name, 90-day uptime and status; bars only, no sparkline or link. */
-function TotalRow({ total }: { total: PublicTotal }) {
+function TotalRow({ total, showStats }: { total: PublicTotal; showStats: boolean }) {
 	const pill = PILL[TOTAL_PILL[total.status]];
+	const [open, setOpen] = useState(false);
+	const panelId = "uptime-stats-total";
+	const nameCls = "min-w-0 break-words font-semibold leading-snug [overflow-wrap:anywhere] sm:truncate sm:leading-normal";
 	return (
 		<div className="status-item px-4 py-3.5 sm:px-5">
 			<div className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 sm:gap-x-4">
-				<span className="min-w-0 break-words font-semibold leading-snug [overflow-wrap:anywhere] sm:truncate sm:leading-normal">{total.name}</span>
+				{showStats ? (
+					<button
+						type="button"
+						className="inline-flex min-w-0 items-center gap-1 justify-self-start rounded-sm text-left hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+						aria-expanded={open}
+						aria-controls={panelId}
+						onClick={() => setOpen((v) => !v)}
+					>
+						<span className={nameCls}>{total.name}</span>
+						<ChevronDown className={cn("size-3.5 shrink-0 text-muted-foreground transition-transform", open && "rotate-180")} />
+					</button>
+				) : (
+					<span className={nameCls}>{total.name}</span>
+				)}
 				<div className="flex items-center justify-end gap-3">
 					<span className="whitespace-nowrap text-sm tabular-nums text-muted-foreground sm:w-16 sm:text-right" title="Uptime, last 90 days (average of all items)">
 						{formatUptime(total.uptime_90d)}
@@ -391,6 +407,13 @@ function TotalRow({ total }: { total: PublicTotal }) {
 					</span>
 				</div>
 			</div>
+			{showStats && open && (
+				<UptimeStatCards
+					id={panelId}
+					className="mt-3"
+					stats={ITEM_UPTIME_STATS.map(({ label, key }) => ({ label, value: total[key] }))}
+				/>
+			)}
 			{total.bars.length > 0 && <UptimeBars bars={total.bars} incidents={total.incidents} />}
 		</div>
 	);
