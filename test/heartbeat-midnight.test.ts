@@ -80,3 +80,12 @@ describe("upside-down midnight heartbeat", () => {
 		expect(status(expired, true, "down").status).toBe("up");
 	});
 });
+
+describe("midnight heartbeat that reported a failure", () => {
+	it("stays failed for the day, then goes back to waiting for a ping", () => {
+		const at = Date.UTC(2026, 9, 30, 18, 0);
+		const m = { last_ping_at: at, ping_failed: "exit 3", created_at: at - 86_400_000 };
+		expect(evaluateHeartbeat({ period_s: 86_400, grace_s: 0, reset: "midnight" }, m, at + 60_000, "UTC")).toMatchObject({ ok: false, message: "exit 3" });
+		expect(evaluateHeartbeat({ period_s: 86_400, grace_s: 0, reset: "midnight" }, m, at + 86_400_000, "UTC")).toMatchObject({ ok: false, message: "No ping received today" });
+	});
+});

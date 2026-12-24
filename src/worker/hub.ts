@@ -32,6 +32,8 @@ export interface Live {
 	last_latency_ms: number | null;
 	last_message: string | null;
 	last_ping_at: number | null;
+	/** Heartbeats: set while the last ping reported a failure (optional: state persisted before it existed). */
+	ping_failed?: string | null;
 	run_started_at: number | null;
 	domain_expires_at: number | null;
 	warned_expiry: number | null;
@@ -174,6 +176,7 @@ export function overlay(m: MonitorRow, l: Live | undefined): MonitorRow {
 	if (!l) return m;
 	const out = { ...m } as Record<string, unknown>;
 	for (const k of LIVE_KEYS) out[k] = l[k];
+	out.ping_failed = l.ping_failed ?? null;
 	return out as unknown as MonitorRow;
 }
 
@@ -291,6 +294,8 @@ export class Hub extends DurableObject<Env> {
 		const midnight = dayStart(now, tz);
 		for (const m of this.cfg!.monitors) {
 			const l = liveFromRow(m);
+			// Not a D1 column: a reseed must not turn a reported failure into "on time".
+			l.ping_failed = this.s?.live[m.id]?.ping_failed ?? null;
 			const pts = (samples.get(m.id) ?? []).sort((a, b) => a.ts - b.ts);
 			st.recent[m.id] = pts.slice(-RECENT_N);
 			const cur = pts.filter((p) => p.ts >= hour);
@@ -794,6 +799,9 @@ export class Hub extends DurableObject<Env> {
 		} else {
 			const prev = l.last_ping_at;
 			const hadRun = l.run_started_at != null;
+			const failed = ok ? null : message || "Reported a failure";
+			if ((l.ping_failed ?? null) !== failed) this.mustSave = true;
+			l.ping_failed = failed;
 			l.last_ping_at = now;
 			l.run_started_at = null;
 			await this.record(m, { ok, latency_ms: latency, message }, this.maintenance(now).monitors.has(m.id), now);
