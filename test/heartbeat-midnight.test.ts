@@ -80,3 +80,26 @@ describe("upside-down midnight heartbeat", () => {
 		expect(status(expired, true, "down").status).toBe("up");
 	});
 });
+
+describe("midnight heartbeat that reported a failure", () => {
+	it("stays failed for the day, then goes back to waiting for a ping", () => {
+		const at = Date.UTC(2026, 9, 30, 18, 0);
+		const m = { last_ping_at: at, ping_failed: "exit 3", created_at: at - 86_400_000 };
+		expect(evaluateHeartbeat({ period_s: 86_400, grace_s: 0, reset: "midnight" }, m, at + 60_000, "UTC")).toMatchObject({ ok: false, message: "exit 3" });
+		expect(evaluateHeartbeat({ period_s: 86_400, grace_s: 0, reset: "midnight" }, m, at + 86_400_000, "UTC")).toMatchObject({ ok: false, message: "No ping received today" });
+	});
+});
+
+describe("upside-down heartbeat that received a failure ping", () => {
+	it("midnight reset: a /fail counts as a ping, so it stays down for the day", () => {
+		const at = Date.UTC(2026, 9, 30, 18, 0);
+		const m = { last_ping_at: at, ping_failed: "Job reported failure", created_at: at - 86_400_000, upside_down: 1 };
+		expect(status(evaluateHeartbeat(midnightCfg, m, at + 60_000, "UTC"))).toMatchObject({ status: "down" });
+		expect(status(evaluateHeartbeat(midnightCfg, m, at + 86_400_000, "UTC"), true, "down").status).toBe("up");
+	});
+	it("period reset: a /fail counts as a ping, so it stays down for the interval", () => {
+		const at = Date.UTC(2026, 9, 30, 18, 0);
+		const m = { last_ping_at: at, ping_failed: "Exit code 1", created_at: at - 86_400_000, upside_down: 1 };
+		expect(status(evaluateHeartbeat(periodCfg, m, at + 60_000, "UTC")).status).toBe("down");
+	});
+});

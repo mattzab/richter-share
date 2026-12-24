@@ -29,6 +29,8 @@ export interface MonitorRow {
 	last_message: string | null;
 	push_token: string | null;
 	last_ping_at: number | null;
+	/** Heartbeats: message of the last ping when it reported a failure (Hub state only, not a D1 column). */
+	ping_failed?: string | null;
 	run_started_at: number | null;
 	domain_expires_at: number | null;
 	warned_expiry: number | null;
@@ -51,16 +53,22 @@ export function localDay(ts: number, timeZone: string): string {
  * Heartbeat raw outcome. Midnight mode is a calendar day in `timeZone`, not a rolling 24 h
  * from the ping. `upside_down` only affects the never-pinged midnight case (skip the pending wait
  * so nextState can flip immediately to UP).
+ * A ping that reported a failure holds until the next successful one: being on time does not make it OK.
+ * An upside-down heartbeat treats any ping (even a /fail) as a ping, so it ignores ping_failed.
  */
+function heldFailure(m: { ping_failed?: string | null; upside_down?: number | boolean }): boolean {
+	return m.ping_failed != null && !m.upside_down;
+}
+
 export function evaluateHeartbeat(
 	cfg: HeartbeatConfig,
-	m: { last_ping_at: number | null; created_at: number; upside_down?: number | boolean },
+	m: { last_ping_at: number | null; ping_failed?: string | null; created_at: number; upside_down?: number | boolean },
 	now: number,
 	timeZone = "UTC",
 ): CheckResult | null {
 	if (cfg.reset === "midnight") {
 		if (!m.last_ping_at) return { ok: false, latency_ms: null, message: "No ping received" };
-		if (localDay(m.last_ping_at, timeZone) === localDay(now, timeZone)) return { ok: true, latency_ms: null, message: "Ping received today" };
+		if (localDay(m.last_ping_at, timeZone) === localDay(now, timeZone)) return heldFailure(m) ? { ok: false, latency_ms: null, message: m.ping_failed ?? null } : { ok: true, latency_ms: null, message: "Ping received today" };
 		return { ok: false, latency_ms: null, message: "No ping received today" };
 	}
 	const deadline = (cfg.period_s + cfg.grace_s) * 1000;
@@ -71,6 +79,7 @@ export function evaluateHeartbeat(
 	}
 	const age = now - m.last_ping_at;
 	if (age > deadline) return { ok: false, latency_ms: null, message: `No ping for ${Math.round(age / 60000)} min` };
+	if (heldFailure(m)) return { ok: false, latency_ms: null, message: m.ping_failed ?? null };
 	if (age > cfg.period_s * 1000) return { ok: true, degraded: true, latency_ms: null, message: "Late, within grace period" };
 	return { ok: true, latency_ms: null, message: "Last ping on time" };
 }
@@ -97,7 +106,7 @@ export async function latestContainers(env: Env, systemId: string): Promise<{ cr
 /** Run the type-specific check. Returns null when there is nothing to record (e.g. waiting for first data). */
 export async function runCheck(
 	env: Env,
-	m: Pick<MonitorRow, "id" | "type" | "config" | "timeout_ms" | "last_ping_at" | "run_started_at" | "created_at">,
+	m: Pick<MonitorRow, "id" | "type" | "config" | "timeout_ms" | "last_ping_at" | "ping_failed" | "run_started_at" | "created_at">,
 	now = Date.now(),
 	deps: CheckDeps = {},
 ): Promise<CheckResult | null> {

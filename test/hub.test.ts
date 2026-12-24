@@ -226,6 +226,62 @@ describe("Hub", () => {
 		expect((await fresh().monitorState("fast"))?.live?.status).toBe("up");
 	});
 
+
+	it("holds a reported failure until the next successful ping", async () => {
+		const fresh = () => (hubObj = make()); // evicted between every request
+		const live = async () => (await fresh().monitorState("hb")).live!;
+		await minute(2, true);
+		vi.mocked(notify).mockClear();
+		// Reports arrive every 2 minutes with a tick in between, as from a cron job that keeps failing.
+		for (let i = 0; i < 3; i++) {
+			vi.advanceTimersByTime(20_000);
+			await fresh().ping("tok", "ok", false, "Port 443 not answering", null);
+			for (let t = 0; t < 2; t++) {
+				vi.advanceTimersByTime(50_000);
+				await fresh().tick(Date.now());
+				expect(await live()).toMatchObject({ status: "down", last_message: "Port 443 not answering" });
+			}
+		}
+		// One outage and one alert, not a down/up pair per report; a reseed from D1 keeps it too.
+		expect(incidents()).toEqual([{ started_at: expect.any(Number), resolved_at: null }]);
+		expect(vi.mocked(notify).mock.calls).toHaveLength(1);
+		await hubObj.reload({ reseed: true });
+		await fresh().tick(Date.now());
+		expect((await live()).status).toBe("down");
+		await fresh().ping("tok", "ok", true, null, null);
+		await fresh().tick(Date.now());
+		expect((await live()).status).toBe("up");
+		expect(incidents()).toEqual([{ started_at: expect.any(Number), resolved_at: expect.any(Number) }]);
+	});
+
+	it("upside-down midnight heartbeat treats a failure ping as a ping and stays down", async () => {
+		const fresh = () => (hubObj = make());
+		const live = async () => (await fresh().monitorState("hb")).live!;
+		d1.sql.prepare(`UPDATE monitors SET upside_down = 1, config = '{"period_s":86400,"grace_s":0,"reset":"midnight"}' WHERE id = 'hb'`).run();
+		await hubObj.reload({ reseed: true });
+		await minute(1);
+		expect((await live()).status).toBe("up");
+		// A /fail is still a ping: down straight away, and still down after ticks and a reseed.
+		await fresh().ping("tok", "fail", false, "Job reported failure", null);
+		for (let t = 0; t < 3; t++) {
+			vi.advanceTimersByTime(60_000);
+			await fresh().tick(Date.now());
+			expect((await live()).status).toBe("down");
+		}
+		// Already down from a normal ping: a later /fail must not flip it back up.
+		await fresh().ping("tok", "ok", true, null, null);
+		vi.advanceTimersByTime(60_000);
+		await fresh().tick(Date.now());
+		expect((await live()).status).toBe("down");
+		await fresh().ping("tok", "fail", false, "Job reported failure", null);
+		await hubObj.reload({ reseed: true });
+		for (let t = 0; t < 3; t++) {
+			vi.advanceTimersByTime(60_000);
+			await fresh().tick(Date.now());
+			expect((await live()).status).toBe("down");
+		}
+	});
+
 	it("evaluates heartbeats every tick: fresh last check, Late and Down on time, even with retries and evictions", async () => {
 		// "hb": pings every 60 s, 60 s + 600 s grace, but a leftover (hidden) 300 s check interval. Probe-like twin with 1 retry.
 		d1.sql.prepare(`UPDATE monitors SET config = '{"period_s":60,"grace_s":600}', interval_s = 300 WHERE id = 'hb'`).run();
