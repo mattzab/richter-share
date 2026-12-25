@@ -171,6 +171,15 @@ function liveFromRow(m: MonitorRow): Live {
 	};
 }
 
+/** A heartbeat whose status resets at local midnight (config.reset === "midnight"). */
+const midnightReset = (m: MonitorRow) => m.type === "heartbeat" && parseJson<HeartbeatConfig>(m.config, { period_s: 3600, grace_s: 300 }).reset === "midnight";
+
+/**
+ * Check status a midnight-reset heartbeat has from local midnight until its first ping of the new day:
+ * down, or up when upside down. Maintenance wins, as in nextState.
+ */
+const midnightIdle = (m: MonitorRow, inMaint: boolean) => (inMaint ? 3 : m.upside_down ? 1 : 0);
+
 /** A D1 monitors row with the Hub's live columns laid over it. */
 export function overlay(m: MonitorRow, l: Live | undefined): MonitorRow {
 	if (!l) return m;
@@ -308,6 +317,9 @@ export class Hub extends DurableObject<Env> {
 			if (m.type === "heartbeat" && last) {
 				l.acct_at = Math.max(last.ts, midnight);
 				l.acct_status = last.status;
+				// Rebuilt after midnight but before the new day's first sample: time since midnight runs on
+				// the new day's status, not on yesterday's last one.
+				if (last.ts < midnight && midnightReset(m)) l.acct_status = midnightIdle(m, this.inMaintenance(m, this.maintenance(now).monitors));
 			}
 			st.live[m.id] = l;
 		}
@@ -360,6 +372,10 @@ export class Hub extends DurableObject<Env> {
 		await this.seed(now);
 		await this.ctx.storage.delete("hist");
 		await this.save();
+	}
+
+	private inMaintenance(m: MonitorRow, monitors: Set<string>): boolean {
+		return monitors.has(m.id) || (m.parent_id != null && monitors.has(m.parent_id));
 	}
 
 	private maintenance(now: number) {
@@ -465,11 +481,16 @@ export class Hub extends DurableObject<Env> {
 		if (hour === S.hour && !newDay) return;
 		if (newDay) {
 			const midnight = dayStart(now, this.tz);
+			const maintAtMidnight = this.maintenance(midnight).monitors;
 			for (const m of this.cfg?.monitors ?? []) {
 				const l = S.live[m.id];
 				if (m.type !== "heartbeat" || m.paused || !l || l.acct_at == null || l.acct_status == null || l.acct_at >= midnight) continue;
 				this.addMinutes(m.id, l.acct_status, l.acct_at, midnight, hbCap(m));
 				l.acct_at = midnight;
+				// A midnight-reset heartbeat changes status at midnight itself, but the first evaluation of the
+				// new day only records that a few seconds later (the cron runs after the system polls). Carry
+				// the new day's status from midnight, or those seconds land on the new day with the old status.
+				if (midnightReset(m)) l.acct_status = midnightIdle(m, this.inMaintenance(m, maintAtMidnight));
 			}
 			for (const [id, a] of Object.entries(S.sys)) {
 				if (a.at != null && a.at < midnight) this.sysMinutes(id, a, midnight, false);
@@ -821,7 +842,10 @@ export class Hub extends DurableObject<Env> {
 			const l = S.live[m.id];
 			if (m.type === "heartbeat" && !m.paused && l?.acct_at != null && l.acct_status != null) {
 				const from = Math.max(l.acct_at, midnight, now - hbCap(m));
-				if (now > from) d[COLS[l.acct_status] ?? "up"] += (now - from) / 60_000;
+				// Read after midnight but before the roll: yesterday's status ended at midnight.
+				const stale = l.acct_at < midnight && midnightReset(m);
+				const st = stale ? midnightIdle(m, this.inMaintenance(m, this.maintenance(midnight).monitors)) : l.acct_status;
+				if (now > from) d[COLS[st] ?? "up"] += (now - from) / 60_000;
 			}
 			out[m.id] = d;
 		}
